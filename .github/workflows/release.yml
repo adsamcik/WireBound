@@ -99,6 +99,19 @@ jobs:
           fi
           "$executable" --startup-check
 
+      - name: Launch published desktop app
+        shell: pwsh
+        env:
+          WIREBOUND_STARTUP_TEST_EXECUTABLE: ${{ github.workspace }}/publish/${{ matrix.runtime }}/${{ runner.os == 'Windows' && 'WireBound.exe' || 'WireBound' }}
+        run: |
+          $testArgs = @('run', '--project', 'tests/WireBound.Tests/WireBound.Tests.csproj', '--configuration', 'Release',
+                        '--', '--treenode-filter', '/*/*/StartupSmokeTests/DesktopStartup_OpensDashboard')
+          if ($IsLinux) {
+            xvfb-run --auto-servernum dotnet @testArgs
+          } else {
+            dotnet @testArgs
+          }
+
       - name: Restore pinned Velopack CLI
         run: dotnet tool restore
 

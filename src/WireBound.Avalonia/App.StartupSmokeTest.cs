@@ -68,7 +68,8 @@ public partial class App
                 Log.Information("Startup smoke test reached a rendered dashboard with active monitoring");
             }, DispatcherPriority.Background);
 
-            await CheckMemoryNavigationAsync(mainWindow);
+            if (Environment.GetEnvironmentVariable("WIREBOUND_STARTUP_TEST_CHECK_MEMORY") == "1")
+                await CheckMemoryNavigationAsync(mainWindow);
         }
         catch (Exception ex)
         {

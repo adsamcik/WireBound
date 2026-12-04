@@ -56,6 +56,29 @@ public sealed class DashboardViewModelTests : IAsyncDisposable
     }
 
     [Test]
+    public async Task ReturningFromProcesses_RestoresDashboardRankingWhenItsMetricColumnIsHidden()
+    {
+        _processUsage.CaptureAsync(Arg.Any<CancellationToken>()).Returns(
+            Task.FromResult<IReadOnlyList<ProcessUsageSnapshot>>(
+            [
+                new() { ProcessId = 1, CpuPercent = 20, HasCpuSample = true, DownloadSpeedBps = 10, HasNetworkStats = true },
+                new() { ProcessId = 2, CpuPercent = 10, HasCpuSample = true, DownloadSpeedBps = 20, HasNetworkStats = true }
+            ]));
+        var dashboard = CreateDashboard();
+        await dashboard.Processes.InitializationTask;
+        dashboard.TopContributors.Select(process => process.ProcessId).Should().Equal(2, 1);
+
+        _navigation.CurrentView.Returns(Routes.Apps);
+        _navigation.NavigationChanged += Raise.Event<Action<string>>(Routes.Apps);
+        await dashboard.Processes.ToggleProcessColumnCommand.ExecuteAsync(dashboard.Processes.DownloadColumn);
+        dashboard.Processes.ProcessItems.Select(process => process.ProcessId).Should().Equal(1, 2);
+
+        _navigation.CurrentView.Returns(Routes.Overview);
+        _navigation.NavigationChanged += Raise.Event<Action<string>>(Routes.Overview);
+        dashboard.TopContributors.Select(process => process.ProcessId).Should().Equal(2, 1);
+    }
+
+    [Test]
     public void ResourceFocus_RemainsWhereTheUserPutIt_WhenPressureChanges()
     {
         var dashboard = CreateDashboard();

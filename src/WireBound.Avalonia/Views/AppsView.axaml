@@ -193,9 +193,9 @@
                 <Border Padding="12,10"
                         BorderBrush="{StaticResource DividerBrush}"
                         BorderThickness="0,0,0,1">
-                    <Grid ColumnDefinitions="*, Auto, Auto, Auto"
-                          ColumnSpacing="10">
-                        <Grid MinWidth="260">
+                    <Grid ColumnDefinitions="*, Auto, Auto, Auto, Auto"
+                          ColumnSpacing="8">
+                        <Grid MinWidth="136">
                             <TextBox Text="{Binding SearchText}"
                                      PlaceholderText="Search name, PID, or executable path"
                                      MinHeight="40"
@@ -261,6 +261,38 @@
 
                         <Button Grid.Column="3"
                                 Classes="Secondary"
+                                MinHeight="40"
+                                IsEnabled="{Binding CanChooseColumns}"
+                                AutomationProperties.Name="Choose process columns"
+                                AutomationProperties.HelpText="Show or hide metrics in the process table">
+                            <TextBlock Text="Columns" />
+                            <Button.Flyout>
+                                <Flyout Placement="BottomEdgeAlignedRight">
+                                    <StackPanel MinWidth="180" Spacing="6">
+                                        <ItemsControl ItemsSource="{Binding MetricColumns}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ProcessColumnOption">
+                                                    <CheckBox Content="{Binding Label}"
+                                                              IsChecked="{Binding IsVisible, Mode=OneWay}"
+                                                              Command="{Binding $parent[ItemsControl].((vm:AppsViewModel)DataContext).ToggleProcessColumnCommand}"
+                                                              CommandParameter="{Binding}"
+                                                              AutomationProperties.Name="{Binding Label}" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <TextBlock Text="{Binding ColumnSaveError}"
+                                                   IsVisible="{Binding ColumnSaveError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                                   AutomationProperties.LiveSetting="Polite"
+                                                   Classes="Caption"
+                                                   MaxWidth="200"
+                                                   TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Flyout>
+                            </Button.Flyout>
+                        </Button>
+
+                        <Button Grid.Column="4"
+                                Classes="Secondary"
                                 Command="{Binding RefreshCommand}"
                                 IsEnabled="{Binding CanRefresh}"
                                 Width="40"
@@ -282,90 +314,55 @@
                 <ScrollViewer Grid.Column="0"
                               MinHeight="0"
                               HorizontalScrollBarVisibility="Auto"
-                              VerticalScrollBarVisibility="Disabled">
-                    <Grid MinWidth="930"
+                              VerticalScrollBarVisibility="Disabled"
+                              AllowAutoHide="False">
+                    <Grid MinWidth="{Binding ProcessTableMinWidth}"
                           MinHeight="0"
                           RowDefinitions="Auto,*">
-                <!-- Header cells fill their complete columns. The selected sort
-                     receives a persistent tint; arrows only communicate direction. -->
+                <!-- The header and virtualized rows use the same metric widths and scrollbar gutter. -->
                 <Border Grid.Row="0"
                         Background="{StaticResource BorderSubtleBrush}"
                         BorderBrush="{StaticResource DividerBrush}"
                         BorderThickness="0,0,0,1"
-                        Padding="8,2">
-                    <Grid ColumnDefinitions="*, 92, 128, 120, 120, 120"
-                          ColumnSpacing="4">
+                        Padding="12,2,28,2">
+                    <Grid ColumnDefinitions="*,Auto">
                         <Button Classes="SortHeader"
-                                Classes.active="{Binding IsNameSort}"
+                                Classes.active="{Binding NameColumn.IsActiveSort}"
                                 HorizontalContentAlignment="Left"
                                 Command="{Binding ToggleSortCommand}"
-                                CommandParameter="{x:Static vm:ProcessUsageSortColumn.Name}"
-                                AutomationProperties.Name="Sort processes by name"
-                                AutomationProperties.HelpText="Sort the running process table by application or process name">
+                                CommandParameter="{Binding NameColumn.SortColumn}"
+                                AutomationProperties.Name="{Binding NameColumn.SortActionName}">
                             <StackPanel Orientation="Horizontal" Spacing="6">
-                                <TextBlock Text="PROCESS" />
-                                <TextBlock Text="{Binding NameSortGlyph}" FontSize="9" />
+                                <TextBlock Text="{Binding NameColumn.Label}" />
+                                <TextBlock Text="{Binding NameColumn.SortGlyph}"
+                                           IsVisible="{Binding NameColumn.IsActiveSort}" FontSize="9" />
                             </StackPanel>
                         </Button>
-                        <Button Grid.Column="1"
-                                Classes="SortHeader"
-                                Classes.active="{Binding IsCpuSort}"
-                                HorizontalContentAlignment="Right"
-                                Command="{Binding ToggleSortCommand}"
-                                CommandParameter="{x:Static vm:ProcessUsageSortColumn.Cpu}"
-                                AutomationProperties.Name="Sort processes by CPU"
-                                AutomationProperties.HelpText="Sort the running process table by current CPU usage">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <TextBlock Text="CPU" />
-                                <TextBlock Text="{Binding CpuSortGlyph}" FontSize="9" />
-                            </StackPanel>
-                        </Button>
-                        <Button Grid.Column="2"
-                                Classes="SortHeader"
-                                Classes.active="{Binding IsMemorySort}"
-                                HorizontalContentAlignment="Right"
-                                Command="{Binding ToggleSortCommand}"
-                                CommandParameter="{x:Static vm:ProcessUsageSortColumn.Memory}"
-                                AutomationProperties.Name="Sort processes by memory"
-                                AutomationProperties.HelpText="Sort the running process table by physical memory usage">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <TextBlock Text="RESIDENT RAM" />
-                                <TextBlock Text="{Binding MemorySortGlyph}" FontSize="9" />
-                            </StackPanel>
-                        </Button>
-                        <Button Grid.Column="3"
-                                Classes="SortHeader"
-                                Classes.active="{Binding IsDownloadSort}"
-                                HorizontalContentAlignment="Right"
-                                Command="{Binding ToggleSortCommand}"
-                                CommandParameter="{x:Static vm:ProcessUsageSortColumn.Download}"
-                                AutomationProperties.Name="Sort processes by download speed"
-                                AutomationProperties.HelpText="Sort the running process table by current download speed">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <TextBlock Text="DOWNLOAD" />
-                                <TextBlock Text="{Binding DownloadSortGlyph}" FontSize="9" />
-                            </StackPanel>
-                        </Button>
-                        <Button Grid.Column="4"
-                                Classes="SortHeader"
-                                Classes.active="{Binding IsUploadSort}"
-                                HorizontalContentAlignment="Right"
-                                Command="{Binding ToggleSortCommand}"
-                                CommandParameter="{x:Static vm:ProcessUsageSortColumn.Upload}"
-                                AutomationProperties.Name="Sort processes by upload speed"
-                                AutomationProperties.HelpText="Sort the running process table by current upload speed">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <TextBlock Text="UPLOAD" />
-                                <TextBlock Text="{Binding UploadSortGlyph}" FontSize="9" />
-                            </StackPanel>
-                        </Button>
-                        <Border Grid.Column="5" Padding="10,8">
-                            <TextBlock Text="SESSION"
-                                       Classes="MetricLabel"
-                                       FontSize="11"
-                                       HorizontalAlignment="Right"
-                                       VerticalAlignment="Center" />
-                        </Border>
+                        <ItemsControl Grid.Column="1" ItemsSource="{Binding MetricColumns}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <StackPanel Orientation="Horizontal" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:ProcessColumnOption">
+                                    <Button Classes="SortHeader"
+                                            Width="{Binding Width}"
+                                            IsVisible="{Binding IsVisible}"
+                                            Classes.active="{Binding IsActiveSort}"
+                                            HorizontalContentAlignment="Right"
+                                            Command="{Binding $parent[ItemsControl].((vm:AppsViewModel)DataContext).ToggleSortCommand}"
+                                            CommandParameter="{Binding SortColumn}"
+                                            AutomationProperties.Name="{Binding SortActionName}">
+                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                            <TextBlock Text="{Binding Label}" />
+                                            <TextBlock Text="{Binding SortGlyph}"
+                                                       IsVisible="{Binding IsActiveSort}" FontSize="9" />
+                                        </StackPanel>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
                     </Grid>
                 </Border>
 
@@ -380,6 +377,7 @@
                                  MinHeight="0"
                                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                  ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                 ScrollViewer.AllowAutoHide="True"
                                  AutomationProperties.Name="Running processes"
                                  AutomationProperties.HelpText="Virtualized list of processes with live CPU, memory, and network usage">
                             <ListBox.ItemsPanel>
@@ -390,6 +388,7 @@
                             <ListBox.Styles>
                                 <Style Selector="ListBoxItem">
                                     <Setter Property="Padding" Value="0" />
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                                     <Setter Property="Margin" Value="0" />
                                     <Setter Property="Background" Value="Transparent" />
                                     <Setter Property="Cursor" Value="Hand" />
@@ -408,8 +407,8 @@
                                             Background="Transparent"
                                             BorderBrush="{StaticResource DividerBrush}"
                                             BorderThickness="0,0,0,1"
-                                            Padding="12,4"
-                                            Height="52"
+                                            Padding="12,4,28,4"
+                                            MinHeight="52"
                                             ToolTip.Tip="{Binding ExecutablePath}"
                                             AutomationProperties.Name="{Binding DisplayName}"
                                             AutomationProperties.HelpText="Select to inspect process details">
@@ -418,8 +417,7 @@
                                                 <Setter Property="Background" Value="{StaticResource FlyoutItemHoverBrush}" />
                                             </Style>
                                         </Border.Styles>
-                                        <Grid ColumnDefinitions="*, 92, 128, 120, 120, 120"
-                                              ColumnSpacing="4">
+                                        <Grid ColumnDefinitions="*,Auto">
                                             <Grid ColumnDefinitions="Auto, *, Auto" ColumnSpacing="9">
                                                 <Border Width="30"
                                                         Height="30"
@@ -434,17 +432,10 @@
                                                                FontSize="13"
                                                                FontWeight="SemiBold"
                                                                TextTrimming="CharacterEllipsis" />
-                                                    <StackPanel Orientation="Horizontal" Spacing="5">
-                                                        <TextBlock Text="{Binding ProcessName}"
-                                                                   Classes="Caption"
-                                                                   FontSize="10"
-                                                                   TextTrimming="CharacterEllipsis"
-                                                                   MaxWidth="180" />
-                                                        <TextBlock Text="•" Classes="Caption" FontSize="10" />
-                                                        <TextBlock Text="{Binding ProcessId, StringFormat='PID {0}'}"
-                                                                   Classes="Caption"
-                                                                   FontSize="10" />
-                                                    </StackPanel>
+                                                    <TextBlock Text="{Binding ProcessName}"
+                                                               Classes="Caption"
+                                                               FontSize="10"
+                                                               TextTrimming="CharacterEllipsis" />
                                                 </StackPanel>
                                                 <Border Grid.Column="2"
                                                         Background="{StaticResource BorderSubtleBrush}"
@@ -460,47 +451,64 @@
                                                 </Border>
                                             </Grid>
 
-                                            <TextBlock Grid.Column="1"
-                                                       Text="{Binding CpuDisplay}"
-                                                       FontSize="13"
-                                                       FontWeight="SemiBold"
-                                                       Foreground="{StaticResource CpuBrush}"
-                                                       HorizontalAlignment="Right"
-                                                       VerticalAlignment="Center"
-                                                       ToolTip.Tip="CPU usage; a dash means the first sample is pending" />
-                                            <TextBlock Grid.Column="2"
-                                                       Text="{Binding MemoryDisplay}"
-                                                       FontSize="13"
-                                                       FontWeight="SemiBold"
-                                                       Foreground="{StaticResource MemoryBrush}"
-                                                       HorizontalAlignment="Right"
-                                                       VerticalAlignment="Center"
-                                                       TextTrimming="CharacterEllipsis"
-                                                       ToolTip.Tip="{Binding MemoryDisplay}" />
-                                            <TextBlock Grid.Column="3"
-                                                       Text="{Binding DownloadDisplay}"
-                                                       FontSize="13"
-                                                       FontWeight="SemiBold"
-                                                       Foreground="{StaticResource DownloadBrush}"
-                                                       HorizontalAlignment="Right"
-                                                       VerticalAlignment="Center"
-                                                       ToolTip.Tip="A dash means per-process network telemetry is unavailable" />
-                                            <TextBlock Grid.Column="4"
-                                                       Text="{Binding UploadDisplay}"
-                                                       FontSize="13"
-                                                       FontWeight="SemiBold"
-                                                       Foreground="{StaticResource UploadBrush}"
-                                                       HorizontalAlignment="Right"
-                                                       VerticalAlignment="Center"
-                                                       ToolTip.Tip="A dash means per-process network telemetry is unavailable" />
-                                            <TextBlock Grid.Column="5"
-                                                       Text="{Binding SessionTotalDisplay}"
-                                                       FontSize="13"
-                                                       FontWeight="SemiBold"
-                                                       HorizontalAlignment="Right"
-                                                       VerticalAlignment="Center"
-                                                       TextTrimming="CharacterEllipsis"
-                                                       ToolTip.Tip="{Binding SessionTotalDisplay}" />
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                                <StackPanel.Styles>
+                                                    <Style Selector="TextBlock">
+                                                        <Setter Property="FontSize" Value="13" />
+                                                        <Setter Property="FontWeight" Value="SemiBold" />
+                                                        <Setter Property="TextAlignment" Value="Right" />
+                                                        <Setter Property="VerticalAlignment" Value="Center" />
+                                                        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+                                                    </Style>
+                                                </StackPanel.Styles>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).CpuColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).CpuColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding CpuDisplay}"
+                                                               Foreground="{StaticResource CpuBrush}"
+                                                               ToolTip.Tip="A dash means the first CPU sample is pending" />
+                                                </Border>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).MemoryColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).MemoryColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding MemoryDisplay}"
+                                                               Foreground="{StaticResource MemoryBrush}"
+                                                               ToolTip.Tip="{Binding MemoryDisplay}" />
+                                                </Border>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).DownloadColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).DownloadColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding DownloadDisplay}"
+                                                               Foreground="{StaticResource DownloadBrush}"
+                                                               ToolTip.Tip="A dash means per-process network telemetry is unavailable" />
+                                                </Border>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).UploadColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).UploadColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding UploadDisplay}"
+                                                               Foreground="{StaticResource UploadBrush}"
+                                                               ToolTip.Tip="A dash means per-process network telemetry is unavailable" />
+                                                </Border>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).SessionColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).SessionColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding SessionTotalDisplay}"
+                                                               ToolTip.Tip="Total traffic sent and received this session. A dash means network telemetry is unavailable" />
+                                                </Border>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).PrivateMemoryColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).PrivateMemoryColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding PrivateMemoryDisplay}"
+                                                               Foreground="{StaticResource MemoryBrush}"
+                                                               ToolTip.Tip="Private memory reported by the operating system" />
+                                                </Border>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).PidColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).PidColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding ProcessId}"
+                                                               ToolTip.Tip="{Binding ProcessId}" />
+                                                </Border>
+                                            </StackPanel>
                                         </Grid>
                                     </Border>
                                 </DataTemplate>

@@ -39,6 +39,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         UpdateSignalOptions();
         ApplyProcessSort();
 
+        _navigationService.NavigationChanged += OnNavigationChanged;
         Processes.PropertyChanged += OnProcessesPropertyChanged;
         Processes.ProcessItems.CollectionChanged += OnProcessItemsChanged;
     }
@@ -223,6 +224,11 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         SelectedSignal = options[0];
     }
 
+    private void OnNavigationChanged(string route)
+    {
+        if (route == Routes.Overview) ApplyProcessSort();
+    }
+
     private void ApplyProcessSort()
     {
         var sort = SelectedResource switch
@@ -256,6 +262,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _navigationService.NavigationChanged -= OnNavigationChanged;
         Processes.PropertyChanged -= OnProcessesPropertyChanged;
         Processes.ProcessItems.CollectionChanged -= OnProcessItemsChanged;
     }

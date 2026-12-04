@@ -587,6 +587,12 @@
 
             <!-- Memory Alerts -->
             <Border Classes="ElevatedCard">
+                <Border.Styles>
+                    <!-- Leave room for the longest formatted value and both spinner buttons. -->
+                    <Style Selector="NumericUpDown">
+                        <Setter Property="Width" Value="176" />
+                    </Style>
+                </Border.Styles>
                 <StackPanel Spacing="24">
                     <StackPanel Orientation="Horizontal" Spacing="12">
                         <Border Background="{StaticResource MemoryBgTintBrush}" CornerRadius="8" Width="40" Height="40">
@@ -621,7 +627,7 @@
                             </StackPanel>
                             <NumericUpDown Grid.Column="1" Value="{Binding MemoryWarningThresholdPercent}"
                                            Minimum="50" Maximum="99" Increment="5" FormatString="0'%'"
-                                           Width="120" VerticalAlignment="Center"
+                                           VerticalAlignment="Center"
                                            AutomationProperties.Name="Warning Threshold"
                                            AutomationProperties.HelpText="Memory usage percentage that triggers a warning" />
                         </Grid>
@@ -637,7 +643,7 @@
                             </StackPanel>
                             <NumericUpDown Grid.Column="1" Value="{Binding MemoryCriticalThresholdPercent}"
                                            Minimum="60" Maximum="99" Increment="5" FormatString="0'%'"
-                                           Width="120" VerticalAlignment="Center"
+                                           VerticalAlignment="Center"
                                            AutomationProperties.Name="Critical Threshold"
                                            AutomationProperties.HelpText="Memory usage percentage that triggers a critical alert" />
                         </Grid>
@@ -653,7 +659,7 @@
                             </StackPanel>
                             <NumericUpDown Grid.Column="1" Value="{Binding MemoryFreeFloorMb}"
                                            Minimum="512" Maximum="16384" Increment="512" FormatString="0' MB'"
-                                           Width="160" VerticalAlignment="Center"
+                                           VerticalAlignment="Center"
                                            AutomationProperties.Name="Free RAM Floor"
                                            AutomationProperties.HelpText="Minimum free RAM threshold in megabytes to prevent false alarms on large machines" />
                         </Grid>
@@ -669,7 +675,7 @@
                             </StackPanel>
                             <NumericUpDown Grid.Column="1" Value="{Binding MemoryAlertSustainedSeconds}"
                                            Minimum="5" Maximum="120" Increment="5" FormatString="0's'"
-                                           Width="120" VerticalAlignment="Center"
+                                           VerticalAlignment="Center"
                                            AutomationProperties.Name="Sustained Duration"
                                            AutomationProperties.HelpText="Number of consecutive seconds memory must be high before an alert fires" />
                         </Grid>
@@ -685,7 +691,7 @@
                             </StackPanel>
                             <NumericUpDown Grid.Column="1" Value="{Binding MemoryAlertCooldownSeconds}"
                                            Minimum="60" Maximum="3600" Increment="60" FormatString="0's'"
-                                           Width="120" VerticalAlignment="Center"
+                                           VerticalAlignment="Center"
                                            AutomationProperties.Name="Alert Cooldown"
                                            AutomationProperties.HelpText="Minimum time between repeated memory alerts" />
                         </Grid>

@@ -1,83 +1,110 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Text;
 using WireBound.Platform.Abstract.Models;
 using WireBound.Platform.Abstract.Services;
 
 namespace WireBound.Platform.Windows.Services;
 
-/// <summary>
-/// Windows implementation of disk info provider using PhysicalDisk performance counters.
-/// Reads aggregate throughput and busy time across all physical disks (_Total instance).
-/// </summary>
+/// <summary>Samples whole drives from the Windows PhysicalDisk performance counters.</summary>
 [SupportedOSPlatform("windows")]
-public sealed class WindowsDiskInfoProvider : IDiskInfoProvider, IDisposable
+public sealed class WindowsDiskInfoProvider : IDiskInfoProvider
 {
-    private readonly PerformanceCounter? _readBytesCounter;
-    private readonly PerformanceCounter? _writeBytesCounter;
-    private readonly PerformanceCounter? _diskTimeCounter;
-    private readonly bool _available;
-    private bool _disposed;
+    private readonly PerformanceCounterCategory _category = new("PhysicalDisk");
+    private Dictionary<string, DiskCounters> _previous = new(StringComparer.OrdinalIgnoreCase);
 
-    public WindowsDiskInfoProvider()
-    {
-        try
-        {
-            _readBytesCounter = new PerformanceCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total", true);
-            _writeBytesCounter = new PerformanceCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total", true);
-            _diskTimeCounter = new PerformanceCounter("PhysicalDisk", "% Disk Time", "_Total", true);
+    private Dictionary<string, string> _deviceIds = new(StringComparer.OrdinalIgnoreCase);
 
-            // First call to NextValue() returns 0, prime the counters.
-            _ = _readBytesCounter.NextValue();
-            _ = _writeBytesCounter.NextValue();
-            _ = _diskTimeCounter.NextValue();
-            _available = true;
-        }
-        catch
-        {
-            // Performance counters may be unavailable (corrupt registry, disabled service).
-            _available = false;
-        }
-    }
+    public bool SupportsActivityPercent { get; private set; }
 
     public DiskInfoData GetDiskInfo()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
-        if (!_available || _readBytesCounter is null || _writeBytesCounter is null || _diskTimeCounter is null)
-        {
-            return new DiskInfoData();
-        }
-
         try
         {
-            var readBytes = _readBytesCounter.NextValue();
-            var writeBytes = _writeBytesCounter.NextValue();
-            // "% Disk Time" can exceed 100 on multi-disk systems; clamp to a sane range.
-            var activity = Math.Clamp(_diskTimeCounter.NextValue(), 0, 100);
-
-            return new DiskInfoData
+            var category = _category.ReadCategory();
+            var reads = category["Disk Read Bytes/sec"];
+            var writes = category["Disk Write Bytes/sec"];
+            var idleTimes = category["% Idle Time"];
+            if (reads is not null && writes is not null && idleTimes is not null)
             {
-                ReadBytesPerSecond = (long)Math.Max(0, readBytes),
-                WriteBytesPerSecond = (long)Math.Max(0, writeBytes),
-                ActivityPercent = activity
-            };
+                var current = new Dictionary<string, DiskCounters>(StringComparer.OrdinalIgnoreCase);
+                var ids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var devices = new List<DiskDeviceInfo>();
+                foreach (var instance in reads.Keys.Cast<string>().Order(StringComparer.OrdinalIgnoreCase))
+                {
+                    if (instance.Equals("_Total", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var target = GetDeviceTarget(instance);
+                    var id = target ?? _deviceIds.GetValueOrDefault(instance, instance);
+                    ids[instance] = id;
+                    var write = writes[instance];
+                    var idle = idleTimes[instance];
+                    DiskActivitySample? sample = null;
+                    if (target is not null && write is not null && idle is not null)
+                    {
+                        var counters = new DiskCounters(reads[instance].Sample, write.Sample, idle.Sample);
+                        current[id] = counters;
+                        if (_previous.TryGetValue(id, out var previous))
+                            sample = Measure(previous, counters);
+                    }
+
+                    devices.Add(new DiskDeviceInfo(id, $"Disk {instance}", sample));
+                }
+
+                _previous = current;
+                _deviceIds = ids;
+                SupportsActivityPercent = true;
+                return DiskInfoData.FromDevices(devices);
+            }
         }
-        catch
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException
+            or System.ComponentModel.Win32Exception or System.Security.SecurityException)
         {
-            return new DiskInfoData();
+            // Failed reads invalidate the baseline. Retry at the next poll.
         }
+
+        _previous.Clear();
+        SupportsActivityPercent = false;
+        return new DiskInfoData();
     }
 
-    public bool SupportsActivityPercent => _available;
-
-    public void Dispose()
+    // The disk number and drive letters can be reused. Match the underlying device object.
+    private static string? GetDeviceTarget(string instance)
     {
-        if (_disposed) return;
+        var separator = instance.IndexOf(' ');
+        var number = separator < 0 ? instance.AsSpan() : instance.AsSpan(0, separator);
+        if (!uint.TryParse(number, out var diskNumber))
+            return null;
 
-        _readBytesCounter?.Dispose();
-        _writeBytesCounter?.Dispose();
-        _diskTimeCounter?.Dispose();
-
-        _disposed = true;
+        var target = new StringBuilder(1024);
+        return QueryDosDevice($"PhysicalDrive{diskNumber}", target, target.Capacity) == 0
+            ? null
+            : target.ToString();
     }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, EntryPoint = "QueryDosDeviceW")]
+    private static extern uint QueryDosDevice(string deviceName, StringBuilder target, int maxLength);
+
+    internal static DiskActivitySample? Measure(DiskCounters previous, DiskCounters current)
+    {
+        var elapsed = current.Read.TimeStamp - previous.Read.TimeStamp;
+        var elapsed100Ns = current.Idle.BaseValue - previous.Idle.BaseValue;
+        if (elapsed <= 0 || elapsed100Ns <= 0 || current.Read.SystemFrequency <= 0 ||
+            current.Read.RawValue < previous.Read.RawValue || current.Write.RawValue < previous.Write.RawValue ||
+            current.Idle.RawValue < previous.Idle.RawValue)
+        {
+            return null;
+        }
+
+        var seconds = (double)elapsed / current.Read.SystemFrequency;
+        var idleFraction = (double)(current.Idle.RawValue - previous.Idle.RawValue) / elapsed100Ns;
+        return new DiskActivitySample(
+            (long)((current.Read.RawValue - previous.Read.RawValue) / seconds),
+            (long)((current.Write.RawValue - previous.Write.RawValue) / seconds),
+            Math.Clamp(100 * (1 - idleFraction), 0, 100));
+    }
+
+    internal readonly record struct DiskCounters(CounterSample Read, CounterSample Write, CounterSample Idle);
 }

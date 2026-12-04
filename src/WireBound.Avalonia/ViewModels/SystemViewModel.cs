@@ -4,6 +4,7 @@ using LiveChartsCore;
 using LiveChartsCore.Defaults;
 using LiveChartsCore.SkiaSharpView;
 using LiveChartsCore.SkiaSharpView.Painting;
+using LiveChartsCore.SkiaSharpView.Painting.Effects;
 using Microsoft.Extensions.Logging;
 using SkiaSharp;
 using System.Collections.ObjectModel;
@@ -42,7 +43,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     private int _liveWindowPointLimit = 60;
 
     // Buffer for system stats (keeps data even when view is not active)
-    private readonly CircularBuffer<(DateTime Timestamp, double CpuPercent, double MemoryPercent, long DiskReadBps, long DiskWriteBps, double DiskActivityPercent)> _statsBuffer = new(3600);
+    private readonly CircularBuffer<(DateTime Timestamp, double CpuPercent, double MemoryPercent)> _statsBuffer = new(3600);
 
     // Latest-wins coalescing: only one UI post in-flight at a time
     private SystemStats? _pendingSystemStats;
@@ -54,9 +55,6 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     private long _lastMemUsed = -1;
     private long _lastMemTotal = -1;
     private long _lastMemAvailable = -1;
-    private double _lastDiskActivityPercent = -1;
-    private long _lastDiskRead = -1;
-    private long _lastDiskWrite = -1;
 
     // Tab Navigation
     [ObservableProperty]
@@ -158,22 +156,6 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private string _memoryAvailable = "0 B";
 
-    // Disk Properties
-    [ObservableProperty]
-    private double _diskActivityPercent;
-
-    [ObservableProperty]
-    private string _diskActivityFormatted = "0%";
-
-    [ObservableProperty]
-    private string _diskRead = "0 B/s";
-
-    [ObservableProperty]
-    private string _diskWrite = "0 B/s";
-
-    [ObservableProperty]
-    private bool _isDiskActivityAvailable;
-
     // Chart data
     [ObservableProperty]
     private BatchObservableCollection<DateTimePoint> _cpuHistoryPoints = new();
@@ -181,15 +163,8 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private BatchObservableCollection<DateTimePoint> _memoryHistoryPoints = new();
 
-    [ObservableProperty]
-    private BatchObservableCollection<DateTimePoint> _diskReadHistoryPoints = new();
-
-    [ObservableProperty]
-    private BatchObservableCollection<DateTimePoint> _diskWriteHistoryPoints = new();
-
     public ISeries[] CpuSeries { get; }
     public ISeries[] MemorySeries { get; }
-    public ISeries[] DiskSeries { get; }
 
     /// <summary>
     /// X-axis configuration for CPU chart
@@ -304,12 +279,13 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
         ProcessorName = _systemMonitorService.GetProcessorName();
         ProcessorCount = _systemMonitorService.GetProcessorCount();
         IsCpuTemperatureAvailable = _systemMonitorService.IsCpuTemperatureAvailable;
-        IsDiskActivityAvailable = _systemMonitorService.IsDiskActivityAvailable;
 
         // Initialize chart series
         CpuSeries = CreateLineSeries(CpuHistoryPoints, ChartColors.CpuColor, "CPU");
         MemorySeries = CreateLineSeries(MemoryHistoryPoints, ChartColors.MemoryColor, "Memory");
         DiskSeries = CreateDiskSeries(DiskReadHistoryPoints, DiskWriteHistoryPoints);
+        SelectedDiskThroughputSeries = CreateDiskSeries(_selectedDiskReadPoints, _selectedDiskWritePoints);
+        SelectedDiskActivitySeries = CreateLineSeries(_selectedDiskActivityPoints, ChartColors.DiskColor, "Active time", splitGaps: true);
 
         // Subscribe to stats updates
         _systemMonitorService.StatsUpdated += OnStatsUpdated;
@@ -319,13 +295,13 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
 
         // Get initial stats
         var initialStats = _systemMonitorService.GetCurrentStats();
-        UpdateProperties(initialStats);
         if (initialStats != null)
         {
-            _statsBuffer.Add((initialStats.Timestamp, initialStats.Cpu.UsagePercent, initialStats.Memory.UsagePercent,
-                initialStats.Disk.ReadBytesPerSecond, initialStats.Disk.WriteBytesPerSecond, initialStats.Disk.ActivityPercent));
+            _statsBuffer.Add((initialStats.Timestamp, initialStats.Cpu.UsagePercent, initialStats.Memory.UsagePercent));
+            _diskBuffer.Add(new DiskFrame(0, initialStats.Timestamp, initialStats.Disk));
+            UpdateProperties(initialStats);
+            RefreshDiskCharts();
         }
-
         // Load historical data from database
         InitializationTask = LoadSystemHistoryAsync();
     }
@@ -364,9 +340,21 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
             // Populate the in-memory buffer with historical data
             foreach (var snapshot in history)
             {
-                _statsBuffer.Add((snapshot.Timestamp, snapshot.CpuPercent, snapshot.MemoryPercent,
-                    snapshot.DiskReadBytesPerSec, snapshot.DiskWriteBytesPerSec, snapshot.DiskActivityPercent));
+                _statsBuffer.Add((snapshot.Timestamp, snapshot.CpuPercent, snapshot.MemoryPercent));
             }
+
+            // Older records stored zero for both an idle disk and an unmeasured interval.
+            // Retain known aggregate observations and leave ambiguous intervals as gaps.
+            var diskHistory = history.OrderBy(snapshot => snapshot.Timestamp).Select(snapshot =>
+                new DiskFrame(-1, snapshot.Timestamp, new DiskStats
+                {
+                    ReadBytesPerSecond = snapshot.DiskReadBytesPerSec,
+                    WriteBytesPerSecond = snapshot.DiskWriteBytesPerSec,
+                    ActivityPercent = snapshot.DiskActivityPercent,
+                    HasSample = snapshot.DiskReadBytesPerSec > 0 || snapshot.DiskWriteBytesPerSec > 0 ||
+                        snapshot.DiskActivityPercent > 0
+                })).ToArray();
+            Volatile.Write(ref _savedDiskFrames, diskHistory);
 
             // Render chart from buffer on UI thread
             _dispatcher.Post(RefreshChartsFromBuffer);
@@ -386,28 +374,26 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
 
         var cpuPoints = new DateTimePoint[bufferData.Length - startIndex];
         var memPoints = new DateTimePoint[bufferData.Length - startIndex];
-        var diskReadPoints = new DateTimePoint[bufferData.Length - startIndex];
-        var diskWritePoints = new DateTimePoint[bufferData.Length - startIndex];
         for (var i = startIndex; i < bufferData.Length; i++)
         {
             var idx = i - startIndex;
             cpuPoints[idx] = new DateTimePoint(bufferData[i].Timestamp, bufferData[i].CpuPercent);
             memPoints[idx] = new DateTimePoint(bufferData[i].Timestamp, bufferData[i].MemoryPercent);
-            diskReadPoints[idx] = new DateTimePoint(bufferData[i].Timestamp, bufferData[i].DiskReadBps);
-            diskWritePoints[idx] = new DateTimePoint(bufferData[i].Timestamp, bufferData[i].DiskWriteBps);
         }
 
         CpuHistoryPoints.ReplaceAll(cpuPoints);
         MemoryHistoryPoints.ReplaceAll(memPoints);
-        DiskReadHistoryPoints.ReplaceAll(diskReadPoints);
-        DiskWriteHistoryPoints.ReplaceAll(diskWritePoints);
+        RefreshDiskCharts();
     }
 
     private void OnStatsUpdated(object? sender, SystemStats e)
     {
         // Always buffer data regardless of view visibility
-        _statsBuffer.Add((e.Timestamp, e.Cpu.UsagePercent, e.Memory.UsagePercent,
-            e.Disk.ReadBytesPerSecond, e.Disk.WriteBytesPerSecond, e.Disk.ActivityPercent));
+        _statsBuffer.Add((e.Timestamp, e.Cpu.UsagePercent, e.Memory.UsagePercent));
+
+        var diskFrame = new DiskFrame(Interlocked.Increment(ref _diskSequence), e.Timestamp, e.Disk);
+        _diskBuffer.Add(diskFrame);
+        Volatile.Write(ref _pendingDiskFrame, diskFrame);
 
         // Skip UI updates when not visible
         if (!_isViewActive) return;
@@ -420,6 +406,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
             var pending = _pendingSystemStats;
             Interlocked.Exchange(ref _systemUpdateQueued, 0);
             if (pending != null) UpdateProperties(pending);
+            if (_isViewActive) UpdateDiskCharts();
         }, UiDispatcherPriority.Background);
     }
 
@@ -472,33 +459,13 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
             MemoryAvailable = ByteFormatter.FormatBytes(stats.Memory.AvailableBytes);
         }
 
-        // Update Disk properties (cache string formatting)
-        DiskActivityPercent = stats.Disk.ActivityPercent;
-        if (Math.Abs(_lastDiskActivityPercent - stats.Disk.ActivityPercent) >= 0.05)
-        {
-            _lastDiskActivityPercent = stats.Disk.ActivityPercent;
-            DiskActivityFormatted = $"{stats.Disk.ActivityPercent:F1}%";
-        }
-        if (_lastDiskRead != stats.Disk.ReadBytesPerSecond)
-        {
-            _lastDiskRead = stats.Disk.ReadBytesPerSecond;
-            DiskRead = ByteFormatter.FormatSpeedInBytes(stats.Disk.ReadBytesPerSecond);
-        }
-        if (_lastDiskWrite != stats.Disk.WriteBytesPerSecond)
-        {
-            _lastDiskWrite = stats.Disk.WriteBytesPerSecond;
-            DiskWrite = ByteFormatter.FormatSpeedInBytes(stats.Disk.WriteBytesPerSecond);
-        }
-
         // Update chart history
         var timestamp = stats.Timestamp;
         AddHistoryPoint(CpuHistoryPoints, timestamp, stats.Cpu.UsagePercent);
         AddHistoryPoint(MemoryHistoryPoints, timestamp, stats.Memory.UsagePercent);
-        AddHistoryPoint(DiskReadHistoryPoints, timestamp, stats.Disk.ReadBytesPerSecond);
-        AddHistoryPoint(DiskWriteHistoryPoints, timestamp, stats.Disk.WriteBytesPerSecond);
     }
 
-    private void AddHistoryPoint(BatchObservableCollection<DateTimePoint> points, DateTime timestamp, double value)
+    private void AddHistoryPoint(BatchObservableCollection<DateTimePoint> points, DateTime timestamp, double? value)
     {
         points.Add(new DateTimePoint(timestamp, value));
 
@@ -525,7 +492,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     private static ISeries[] CreateLineSeries(
         ObservableCollection<DateTimePoint> points,
         SKColor color,
-        string name)
+        string name, bool splitGaps = false)
     {
         return
         [
@@ -540,7 +507,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
                 GeometrySize = 0,
                 LineSmoothness = 0.5,
                 AnimationsSpeed = TimeSpan.Zero,
-                EnableNullSplitting = false
+                EnableNullSplitting = splitGaps
             }
         ];
     }
@@ -562,20 +529,20 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
                 GeometrySize = 0,
                 LineSmoothness = 0.5,
                 AnimationsSpeed = TimeSpan.Zero,
-                EnableNullSplitting = false
+                EnableNullSplitting = true
             },
             new LineSeries<DateTimePoint>
             {
                 Name = "Write",
                 Values = writePoints,
                 Fill = new SolidColorPaint(ChartColors.DiskWriteColor.WithAlpha(20)),
-                Stroke = new SolidColorPaint(ChartColors.DiskWriteColor, 2),
+                Stroke = new SolidColorPaint(ChartColors.DiskWriteColor, 2) { PathEffect = new DashEffect([6, 4]) },
                 GeometryFill = null,
                 GeometryStroke = null,
                 GeometrySize = 0,
                 LineSmoothness = 0.5,
                 AnimationsSpeed = TimeSpan.Zero,
-                EnableNullSplitting = false
+                EnableNullSplitting = true
             }
         ];
     }

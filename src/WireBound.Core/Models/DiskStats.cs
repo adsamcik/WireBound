@@ -1,4 +1,5 @@
 using WireBound.Core.Helpers;
+using WireBound.Platform.Abstract.Models;
 
 namespace WireBound.Core.Models;
 
@@ -26,6 +27,13 @@ public class DiskStats
     /// Disk activity percentage (0-100), i.e. fraction of time the disk was busy.
     /// </summary>
     public double ActivityPercent { get; set; }
+
+    public bool HasSample { get; init; }
+    public IReadOnlyList<DiskDeviceInfo>? Devices { get; init; }
+
+    public DiskActivitySample? Sample => HasSample
+        ? new DiskActivitySample(ReadBytesPerSecond, WriteBytesPerSecond, ActivityPercent)
+        : null;
 
     /// <summary>
     /// Combined read + write throughput in bytes per second

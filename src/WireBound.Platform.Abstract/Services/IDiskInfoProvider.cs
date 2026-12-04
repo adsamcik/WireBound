@@ -8,7 +8,7 @@ namespace WireBound.Platform.Abstract.Services;
 public interface IDiskInfoProvider
 {
     /// <summary>
-    /// Get current disk activity statistics aggregated across physical drives.
+    /// Get current activity for individual drives and the whole system from a single poll.
     /// </summary>
     DiskInfoData GetDiskInfo();
 

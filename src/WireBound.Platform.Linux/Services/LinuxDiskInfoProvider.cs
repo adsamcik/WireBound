@@ -6,106 +6,82 @@ using WireBound.Platform.Abstract.Services;
 
 namespace WireBound.Platform.Linux.Services;
 
-/// <summary>
-/// Linux implementation of disk info provider using the /proc/diskstats filesystem.
-/// Aggregates read/write throughput across physical disks and derives a busy percentage
-/// from the io_ticks field (time spent doing I/O).
-/// </summary>
+/// <summary>Samples whole-drive counters from /proc/diskstats.</summary>
 [SupportedOSPlatform("linux")]
 public sealed class LinuxDiskInfoProvider : IDiskInfoProvider
 {
     private const string DiskStatsPath = "/proc/diskstats";
-
-    /// <summary>
-    /// Linux reports disk I/O in 512-byte sectors regardless of physical sector size.
-    /// </summary>
     private const long SectorSizeBytes = 512;
 
-    private readonly Dictionary<string, DiskCounters> _previous = new();
-    private readonly Stopwatch _stopwatch = new();
-    private bool _hasBaseline;
+    private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
+    private Dictionary<string, DiskCounters> _previous = new();
 
     private readonly record struct DiskCounters(long ReadSectors, long WriteSectors, long IoTicksMs);
 
-    public LinuxDiskInfoProvider()
-    {
-        _stopwatch.Start();
-    }
-
     public DiskInfoData GetDiskInfo()
     {
-        if (!File.Exists(DiskStatsPath))
-        {
-            return new DiskInfoData();
-        }
-
-        var elapsedSeconds = _stopwatch.Elapsed.TotalSeconds;
-        var elapsedMs = _stopwatch.Elapsed.TotalMilliseconds;
-        _stopwatch.Restart();
-
         try
         {
             var lines = File.ReadAllLines(DiskStatsPath);
+            var elapsed = _stopwatch.Elapsed;
+            _stopwatch.Restart();
+            return ReadSnapshot(lines, elapsed, ReadDiskSequence);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _previous.Clear();
+            return new DiskInfoData();
+        }
+    }
 
-            long readSectorsDelta = 0;
-            long writeSectorsDelta = 0;
-            double maxBusyPercent = 0;
-            var current = new Dictionary<string, DiskCounters>(lines.Length);
+    internal DiskInfoData ReadSnapshot(IEnumerable<string> lines, TimeSpan elapsed, Func<string, string?> diskSequence)
+    {
+        var current = new Dictionary<string, DiskCounters>();
+        var devices = new List<DiskDeviceInfo>();
+        foreach (var line in lines)
+        {
+            var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 3 || !IsPhysicalDisk(parts[2]))
+                continue;
 
-            foreach (var line in lines)
+            var name = parts[2];
+            var id = $"{parts[0]}:{parts[1]}:{name}:{diskSequence(name)}";
+            DiskActivitySample? sample = null;
+            if (parts.Length >= 14 &&
+                long.TryParse(parts[5], NumberStyles.None, CultureInfo.InvariantCulture, out var readSectors) &&
+                long.TryParse(parts[9], NumberStyles.None, CultureInfo.InvariantCulture, out var writeSectors) &&
+                long.TryParse(parts[12], NumberStyles.None, CultureInfo.InvariantCulture, out var ioTicks))
             {
-                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length < 14)
-                    continue;
-
-                var name = parts[2];
-                if (!IsPhysicalDisk(name))
-                    continue;
-
-                if (!long.TryParse(parts[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out var readSectors) ||
-                    !long.TryParse(parts[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out var writeSectors) ||
-                    !long.TryParse(parts[12], NumberStyles.Integer, CultureInfo.InvariantCulture, out var ioTicks))
+                current[id] = new DiskCounters(readSectors, writeSectors, ioTicks);
+                if (elapsed > TimeSpan.Zero && _previous.TryGetValue(id, out var previous) &&
+                    readSectors >= previous.ReadSectors && writeSectors >= previous.WriteSectors &&
+                    ioTicks >= previous.IoTicksMs)
                 {
-                    continue;
-                }
-
-                var counters = new DiskCounters(readSectors, writeSectors, ioTicks);
-                current[name] = counters;
-
-                if (_hasBaseline && _previous.TryGetValue(name, out var prev))
-                {
-                    // Counters monotonically increase; guard against wrap/reset with Max(0, ...).
-                    readSectorsDelta += Math.Max(0, readSectors - prev.ReadSectors);
-                    writeSectorsDelta += Math.Max(0, writeSectors - prev.WriteSectors);
-
-                    if (elapsedMs > 0)
-                    {
-                        var busyMs = Math.Max(0, ioTicks - prev.IoTicksMs);
-                        var busyPercent = busyMs / elapsedMs * 100.0;
-                        if (busyPercent > maxBusyPercent)
-                            maxBusyPercent = busyPercent;
-                    }
+                    sample = new DiskActivitySample(
+                        (long)((readSectors - previous.ReadSectors) * (double)SectorSizeBytes / elapsed.TotalSeconds),
+                        (long)((writeSectors - previous.WriteSectors) * (double)SectorSizeBytes / elapsed.TotalSeconds),
+                        Math.Clamp((ioTicks - previous.IoTicksMs) / elapsed.TotalMilliseconds * 100, 0, 100));
                 }
             }
 
-            _previous.Clear();
-            foreach (var kvp in current)
-                _previous[kvp.Key] = kvp.Value;
-            _hasBaseline = true;
-
-            if (elapsedSeconds <= 0)
-                return new DiskInfoData();
-
-            return new DiskInfoData
-            {
-                ReadBytesPerSecond = (long)(readSectorsDelta * SectorSizeBytes / elapsedSeconds),
-                WriteBytesPerSecond = (long)(writeSectorsDelta * SectorSizeBytes / elapsedSeconds),
-                ActivityPercent = Math.Clamp(maxBusyPercent, 0, 100)
-            };
+            devices.Add(new DiskDeviceInfo(id, name, sample));
         }
-        catch
+
+        _previous = current;
+        devices.Sort((left, right) => StringComparer.Ordinal.Compare(left.Name, right.Name));
+        return DiskInfoData.FromDevices(devices);
+    }
+
+    private static string? ReadDiskSequence(string name)
+    {
+        // Newer kernels expose a lifetime ID even when a device name and number are recycled.
+        try
         {
-            return new DiskInfoData();
+            return File.ReadAllText($"/sys/block/{name}/diskseq").Trim();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
@@ -133,7 +109,8 @@ public sealed class LinuxDiskInfoProvider : IDiskInfoProvider
         // SCSI/SATA/virtio/IDE whole disks: sda, vdb, hdc (letters only, no trailing digit = partition).
         if ((name.StartsWith("sd", StringComparison.Ordinal) ||
              name.StartsWith("vd", StringComparison.Ordinal) ||
-             name.StartsWith("hd", StringComparison.Ordinal)) &&
+             name.StartsWith("hd", StringComparison.Ordinal) ||
+             name.StartsWith("xvd", StringComparison.Ordinal)) &&
             !char.IsDigit(name[^1]))
         {
             return true;
@@ -143,7 +120,10 @@ public sealed class LinuxDiskInfoProvider : IDiskInfoProvider
         if (name.StartsWith("nvme", StringComparison.Ordinal) ||
             name.StartsWith("mmcblk", StringComparison.Ordinal))
         {
-            return !IsNvmeStylePartition(name);
+            return !IsNvmeStylePartition(name) &&
+                !name.Contains("boot", StringComparison.Ordinal) &&
+                !name.EndsWith("rpmb", StringComparison.Ordinal) &&
+                !(name.StartsWith("nvme", StringComparison.Ordinal) && name.Contains('c'));
         }
 
         return false;

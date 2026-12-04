@@ -1,4 +1,7 @@
 using AwesomeAssertions;
+using LiveChartsCore.Defaults;
+using LiveChartsCore.SkiaSharpView;
+using WireBound.Platform.Abstract.Models;
 using WireBound.Avalonia.ViewModels;
 using WireBound.Core;
 using WireBound.Core.Models;
@@ -194,6 +197,80 @@ public class SystemViewModelTests : IAsyncDisposable
     }
 
     #endregion
+
+    [Test]
+    public void DiskSelector_SwitchesHistoryWithoutChangingOverview()
+    {
+        var viewModel = CreateViewModel();
+        PublishDiskStats([
+            new("a", "Disk A", new(100, 200, 25)),
+            new("b", "Disk B", new(300, 400, 50))
+        ]);
+        PublishDiskStats([
+            new("a", "Disk A", new(110, 210, 26)),
+            new("b", "Disk B", new(310, 410, 51))
+        ]);
+
+        viewModel.SelectedDisk = viewModel.DiskOptions[1];
+        DiskValues(viewModel.SelectedDiskThroughputSeries[0] as LineSeries<DateTimePoint>)
+            .Should().Equal(100, 110);
+        viewModel.DiskReadHistoryPoints.TakeLast(2).Select(p => p.Value).Should().Equal(400, 420);
+        viewModel.DiskActivityFormatted.Should().Be(26d.ToString("F1") + "%");
+        viewModel.AggregateDiskRead.Should().Be(WireBound.Core.Helpers.ByteFormatter.FormatSpeedInBytes(420));
+
+        viewModel.SelectedDisk = viewModel.DiskOptions[2];
+        DiskValues(viewModel.SelectedDiskThroughputSeries[0] as LineSeries<DateTimePoint>)
+            .Should().Equal(300, 310);
+        viewModel.SelectedDisk = viewModel.DiskOptions[0];
+        DiskValues(viewModel.SelectedDiskThroughputSeries[0] as LineSeries<DateTimePoint>)
+            .TakeLast(2).Should().Equal(400, 420);
+    }
+
+    [Test]
+    public void DiskSelector_HandlesUnavailableSamplesAndRemoval()
+    {
+        var viewModel = CreateViewModel();
+        PublishDiskStats([new("a", "Disk A", new(100, 200, 25))]);
+        viewModel.SelectedDisk = viewModel.DiskOptions[1];
+
+        PublishDiskStats(null);
+        viewModel.SelectedDisk.Id.Should().Be("a");
+        viewModel.DiskActivityFormatted.Should().Be("—");
+        viewModel.DiskReadHistoryPoints.Last().Value.Should().BeNull();
+
+        PublishDiskStats([new("a", "Disk A", null)]);
+        viewModel.SelectedDisk.Id.Should().Be("a");
+        viewModel.DiskRead.Should().Be("—");
+        PublishDiskStats([new("a", "Disk A", new(0, 0, 0))]);
+        DiskValues(viewModel.SelectedDiskThroughputSeries[0] as LineSeries<DateTimePoint>)
+            .Should().Equal(0);
+        viewModel.DiskStatus.Should().BeNull();
+
+        PublishDiskStats([new("b", "Disk A", null)]);
+        viewModel.SelectedDisk.Name.Should().Be("All drives");
+        viewModel.DiskOptions.Select(d => d.Id).Should().Equal(null, "b");
+        viewModel.SelectedDisk = viewModel.DiskOptions[1];
+        DiskValues(viewModel.SelectedDiskThroughputSeries[0] as LineSeries<DateTimePoint>)
+            .Should().BeEmpty();
+    }
+
+    private static IEnumerable<double?> DiskValues(LineSeries<DateTimePoint>? series) =>
+        series!.Values!.Select(p => p.Value);
+
+    private void PublishDiskStats(IReadOnlyList<DiskDeviceInfo>? devices)
+    {
+        var data = devices is null ? new DiskInfoData() : DiskInfoData.FromDevices(devices);
+        var stats = CreateDefaultSystemStats();
+        stats.Disk = new DiskStats
+        {
+            HasSample = data.HasSample,
+            Devices = data.Devices,
+            ActivityPercent = data.ActivityPercent,
+            ReadBytesPerSecond = data.ReadBytesPerSecond,
+            WriteBytesPerSecond = data.WriteBytesPerSecond
+        };
+        _systemMonitorMock.StatsUpdated += Raise.Event<EventHandler<SystemStats>>(_systemMonitorMock, stats);
+    }
 
     #region Property Default Tests
 

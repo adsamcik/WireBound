@@ -81,7 +81,9 @@ public sealed class SystemMonitorService : ISystemMonitorService, IDisposable
                     Timestamp = DateTime.Now,
                     ReadBytesPerSecond = diskData.ReadBytesPerSecond,
                     WriteBytesPerSecond = diskData.WriteBytesPerSecond,
-                    ActivityPercent = diskData.ActivityPercent
+                    ActivityPercent = diskData.ActivityPercent,
+                    HasSample = diskData.HasSample,
+                    Devices = diskData.Devices
                 }
             };
 

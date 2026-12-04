@@ -175,11 +175,11 @@
                             <TextBlock Grid.Column="2" Text="›" FontSize="18" Foreground="{StaticResource MutedTextBrush}" Margin="0,-4,0,0" />
                         </Grid>
                         <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6">
-                            <TextBlock Text="{Binding System.DiskRead}" FontSize="17" FontWeight="SemiBold" />
+                            <TextBlock Text="{Binding System.AggregateDiskRead}" FontSize="17" FontWeight="SemiBold" />
                             <TextBlock Text="read" Classes="Caption" VerticalAlignment="Bottom" Margin="0,0,0,2" />
                         </StackPanel>
                         <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="5">
-                            <TextBlock Text="{Binding System.DiskWrite, StringFormat='↑ {0}'}" Classes="Caption" Foreground="{StaticResource DiskBrush}" />
+                            <TextBlock Text="{Binding System.AggregateDiskWrite, StringFormat='↑ {0}'}" Classes="Caption" Foreground="{StaticResource DiskBrush}" />
                             <TextBlock Text="write" Classes="Caption" />
                         </StackPanel>
                     </Grid>

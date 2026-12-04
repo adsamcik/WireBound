@@ -35,7 +35,6 @@
             <Grid ColumnDefinitions="*, Auto">
                 <StackPanel Spacing="4">
                     <TextBlock Text="System" Classes="PageTitle" />
-                    <TextBlock Text="CPU and memory monitoring" Classes="Subtitle" />
                 </StackPanel>
 
                 <!-- Period Selector -->
@@ -144,6 +143,40 @@
 
                 <StackPanel Spacing="20"
                             IsVisible="{Binding SelectedSystemTab, Converter={x:Static ObjectConverters.Equal}, ConverterParameter={x:Static vm:SystemTab.LiveMetrics}}">
+            <Border Classes="ElevatedCard">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="GPU" Classes="SectionHeader" />
+                    <TextBlock Text="{Binding GpuStatus}"
+                               IsVisible="{Binding GpuStatus, Converter={x:Static ObjectConverters.IsNotNull}}"
+                               Classes="Caption" TextWrapping="Wrap" />
+                    <ItemsControl ItemsSource="{Binding GpuAdapters}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <StackPanel Spacing="8" />
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate x:DataType="vm:GpuAdapterViewModel">
+                                <Border Classes="CompactCard" Padding="12,10">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                        <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="Utilization" Classes="Caption" />
+                                                <TextBlock Text="{Binding Utilization}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" Spacing="2">
+                                                <TextBlock Text="Video memory" Classes="Caption" />
+                                                <TextBlock Text="{Binding VideoMemory}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </Border>
             <!-- CPU SECTION -->
             <Border Classes="ElevatedCard" Margin="0,0,0,20">
                 <Grid RowDefinitions="Auto, Auto, Auto, Auto">

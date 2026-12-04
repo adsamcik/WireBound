@@ -2,21 +2,25 @@ using Microsoft.Extensions.Logging;
 using WireBound.Core.Helpers;
 using WireBound.Core.Models;
 using WireBound.Core.Services;
+using WireBound.Platform.Abstract.Models;
 using WireBound.Platform.Abstract.Services;
 
 namespace WireBound.Avalonia.Services;
 
 /// <summary>
-/// Cross-platform system monitoring service that aggregates CPU and memory data from platform providers
+/// Cross-platform system monitoring service that aggregates live statistics from platform providers
 /// </summary>
 public sealed class SystemMonitorService : ISystemMonitorService, IDisposable
 {
     private readonly ICpuInfoProvider _cpuProvider;
     private readonly IMemoryInfoProvider _memoryProvider;
     private readonly IDiskInfoProvider _diskProvider;
+    private readonly IGpuInfoProvider? _gpuProvider;
     private readonly ILogger<SystemMonitorService>? _logger;
     private readonly string _processorName;
     private SystemStats _currentStats = new();
+    private volatile bool _gpuPollingEnabled;
+    private bool _gpuSamplingActive;
     private bool _disposed;
 
     public event EventHandler<SystemStats>? StatsUpdated;
@@ -25,11 +29,13 @@ public sealed class SystemMonitorService : ISystemMonitorService, IDisposable
         ICpuInfoProvider cpuProvider,
         IMemoryInfoProvider memoryProvider,
         IDiskInfoProvider diskProvider,
-        ILogger<SystemMonitorService>? logger = null)
+        ILogger<SystemMonitorService>? logger = null,
+        IGpuInfoProvider? gpuProvider = null)
     {
         _cpuProvider = cpuProvider;
         _memoryProvider = memoryProvider;
         _diskProvider = diskProvider;
+        _gpuProvider = gpuProvider;
         _logger = logger;
         _processorName = cpuProvider.GetProcessorName();
 
@@ -41,6 +47,8 @@ public sealed class SystemMonitorService : ISystemMonitorService, IDisposable
     }
 
     public SystemStats GetCurrentStats() => _currentStats;
+
+    public void SetGpuPollingEnabled(bool enabled) => _gpuPollingEnabled = enabled;
 
     public void Poll()
     {
@@ -84,7 +92,8 @@ public sealed class SystemMonitorService : ISystemMonitorService, IDisposable
                     ActivityPercent = diskData.ActivityPercent,
                     HasSample = diskData.HasSample,
                     Devices = diskData.Devices
-                }
+                },
+                GpuAdapters = PollGpu()
             };
 
             StatsUpdated?.Invoke(this, _currentStats);
@@ -93,6 +102,31 @@ public sealed class SystemMonitorService : ISystemMonitorService, IDisposable
         {
             _logger?.LogError(ex, "Error polling system stats");
         }
+    }
+
+    private IReadOnlyList<GpuAdapterInfo>? PollGpu()
+    {
+        var gpuEnabled = _gpuPollingEnabled;
+        try
+        {
+            if (gpuEnabled)
+            {
+                _gpuSamplingActive = true;
+                return _gpuProvider?.GetAdapters() ?? [];
+            }
+
+            if (_gpuSamplingActive)
+            {
+                _gpuSamplingActive = false;
+                _gpuProvider?.StopSampling();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "GPU readings unavailable");
+        }
+
+        return gpuEnabled ? [] : null;
     }
 
     public string GetProcessorName() => _processorName;

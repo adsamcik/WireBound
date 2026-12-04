@@ -231,4 +231,34 @@ public class SystemMonitorServiceTests : IDisposable
         var action = () => svc.Poll();
         action.Should().Throw<ObjectDisposedException>();
     }
+
+    [Test]
+    public void Poll_OnlySamplesGpuWhenEnabled_AndStillPublishesCpuWhenGpuFails()
+    {
+        var gpu = Substitute.For<IGpuInfoProvider>();
+        var adapter = new GpuAdapterInfo("1", "Discrete GPU", 0, 0, 8_000_000_000);
+        gpu.GetAdapters().Returns(_ => new[] { adapter }, _ => throw new IOException());
+        using var service = new SystemMonitorService(_cpuProvider, _memoryProvider, _diskProvider, _logger, gpu);
+
+        service.Poll();
+        service.GetCurrentStats().GpuAdapters.Should().BeNull();
+        gpu.DidNotReceive().GetAdapters();
+
+        service.SetGpuPollingEnabled(true);
+        service.Poll();
+        service.GetCurrentStats().GpuAdapters.Should().ContainSingle().Which.Should().Be(adapter);
+
+        SystemStats? published = null;
+        service.StatsUpdated += (_, stats) => published = stats;
+        service.Poll();
+        published.Should().NotBeNull();
+        published!.Cpu.UsagePercent.Should().Be(50);
+        published.GpuAdapters.Should().BeEmpty();
+
+        service.SetGpuPollingEnabled(false);
+        service.Poll();
+        service.Poll();
+        gpu.Received(1).StopSampling();
+        service.GetCurrentStats().GpuAdapters.Should().BeNull();
+    }
 }

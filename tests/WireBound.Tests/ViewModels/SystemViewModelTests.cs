@@ -86,6 +86,52 @@ public class SystemViewModelTests : IAsyncDisposable
         return viewModel;
     }
 
+    [Test]
+    public void GpuReadings_ShowAdaptersIndependentlyAndClearWhenLeavingLiveMetrics()
+    {
+        var viewModel = CreateViewModel();
+        viewModel.GpuStatus.Should().Be("Waiting for GPU readings…");
+        _systemMonitorMock.Received().SetGpuPollingEnabled(true);
+
+        _systemMonitorMock.StatsUpdated += Raise.Event<EventHandler<SystemStats>>(_systemMonitorMock, new SystemStats
+        {
+            GpuAdapters =
+            [
+                new GpuAdapterInfo("1", "Discrete GPU", 0, 0, 8_589_934_592),
+                new GpuAdapterInfo("2", "Integrated GPU", null, null, null)
+            ]
+        });
+
+        viewModel.GpuStatus.Should().BeNull();
+        var rows = viewModel.GpuAdapters!;
+        rows.Select(row => row.Utilization).Should().Equal("0%", "Unavailable");
+        rows[0].VideoMemory.Should().StartWith("0 B /");
+        rows[1].VideoMemory.Should().Be("Unavailable");
+
+        _systemMonitorMock.StatsUpdated += Raise.Event<EventHandler<SystemStats>>(_systemMonitorMock, new SystemStats
+        {
+            GpuAdapters =
+            [
+                new GpuAdapterInfo("1", "Discrete GPU", 41, null, 8_589_934_592),
+                new GpuAdapterInfo("2", "Integrated GPU", null, null, null)
+            ]
+        });
+
+        viewModel.GpuAdapters.Should().BeSameAs(rows);
+        rows[0].Utilization.Should().Be("41%");
+        rows[0].VideoMemory.Should().StartWith("Usage unavailable (");
+
+        viewModel.SetSystemWindowVisible(false);
+        viewModel.GpuAdapters.Should().BeNull();
+        _systemMonitorMock.Received().SetGpuPollingEnabled(false);
+
+        _systemMonitorMock.ClearReceivedCalls();
+        viewModel.SetSystemWindowVisible(true);
+        _systemMonitorMock.Received().SetGpuPollingEnabled(true);
+        viewModel.SelectSystemTrendsTabCommand.Execute(null);
+        _systemMonitorMock.Received().SetGpuPollingEnabled(false);
+    }
+
     #region Loading Overlay Tests
 
     [Test]

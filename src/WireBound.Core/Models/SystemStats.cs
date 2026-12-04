@@ -1,3 +1,5 @@
+using WireBound.Platform.Abstract.Models;
+
 namespace WireBound.Core.Models;
 
 /// <summary>
@@ -24,4 +26,7 @@ public class SystemStats
     /// Disk activity statistics
     /// </summary>
     public DiskStats Disk { get; set; } = new();
+
+    /// <summary>Live GPU readings. Null until the first system poll.</summary>
+    public IReadOnlyList<GpuAdapterInfo>? GpuAdapters { get; init; }
 }

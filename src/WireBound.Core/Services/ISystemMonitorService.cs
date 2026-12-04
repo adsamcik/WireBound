@@ -22,6 +22,9 @@ public interface ISystemMonitorService
     /// </summary>
     void Poll();
 
+    /// <summary>Collect live GPU data while the GPU readings are visible.</summary>
+    void SetGpuPollingEnabled(bool enabled);
+
     /// <summary>
     /// Get the processor name/model
     /// </summary>

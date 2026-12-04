@@ -39,6 +39,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _historicalLoadCts;
     private bool _disposed;
     private bool _isViewActive;
+    private bool _isSystemWindowVisible = true;
     private const int MaxBufferedHistoryPoints = 3600;
     private int _liveWindowPointLimit = 60;
 
@@ -65,6 +66,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     partial void OnSelectedSystemTabChanged(SystemTab value)
     {
         OnPropertyChanged(nameof(IsHistoricalTabSelected));
+        UpdateGpuPolling();
         PendingLoadTask = LoadDataForSystemTabAsync(value);
     }
 
@@ -255,6 +257,17 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private string _errorMessage = string.Empty;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(GpuStatus))]
+    private IReadOnlyList<GpuAdapterViewModel>? _gpuAdapters;
+
+    public string? GpuStatus => GpuAdapters switch
+    {
+        null => "Waiting for GPU readings…",
+        { Count: 0 } => "GPU readings unavailable on this system.",
+        _ => null
+    };
+
     public SystemViewModel(
         IUiDispatcher dispatcher,
         ISystemMonitorService systemMonitorService,
@@ -292,6 +305,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
 
         // Subscribe to navigation changes for view-aware updates
         _navigationService.NavigationChanged += OnNavigationChanged;
+        UpdateGpuPolling();
 
         // Get initial stats
         var initialStats = _systemMonitorService.GetCurrentStats();
@@ -320,11 +334,28 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     {
         var wasActive = _isViewActive;
         _isViewActive = IsSystemSurface(route);
+        UpdateGpuPolling();
 
         if (_isViewActive && !wasActive)
         {
             _dispatcher.Post(RefreshChartsFromBuffer);
         }
+    }
+
+    private bool ShowsGpuReadings => _isSystemWindowVisible
+        && _navigationService.CurrentView == Routes.System && !IsHistoricalTabSelected;
+
+    internal void SetSystemWindowVisible(bool visible)
+    {
+        _isSystemWindowVisible = visible;
+        UpdateGpuPolling();
+    }
+
+    private void UpdateGpuPolling()
+    {
+        _systemMonitorService.SetGpuPollingEnabled(ShowsGpuReadings);
+        if (!ShowsGpuReadings)
+            GpuAdapters = null;
     }
 
     private async Task LoadSystemHistoryAsync()
@@ -412,6 +443,24 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
 
     private void UpdateProperties(SystemStats stats)
     {
+        if (ShowsGpuReadings && stats.GpuAdapters is { } adapters)
+        {
+            if (GpuAdapters is { } rows && rows.Select(row => row.Id).SequenceEqual(adapters.Select(adapter => adapter.Id)))
+            {
+                for (var i = 0; i < rows.Count; i++)
+                    rows[i].Update(adapters[i]);
+            }
+            else
+            {
+                GpuAdapters = adapters.Select(adapter =>
+                {
+                    var row = new GpuAdapterViewModel(adapter.Id);
+                    row.Update(adapter);
+                    return row;
+                }).ToArray();
+            }
+        }
+
         // Update CPU properties (cache string formatting)
         CpuUsagePercent = stats.Cpu.UsagePercent;
         if (Math.Abs(_lastCpuPercent - stats.Cpu.UsagePercent) >= 0.05)
@@ -817,5 +866,6 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
         _historicalLoadCts?.Dispose();
         _systemMonitorService.StatsUpdated -= OnStatsUpdated;
         _navigationService.NavigationChanged -= OnNavigationChanged;
+        _systemMonitorService.SetGpuPollingEnabled(false);
     }
 }

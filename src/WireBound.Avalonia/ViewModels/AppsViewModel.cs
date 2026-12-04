@@ -580,7 +580,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
     private void OpenAppConnections()
     {
         if (!CanOpenConnections || SelectedProcess?.AppPath is not { } path) return;
-        _appTraffic!.SetConnections(new(AppIdentity.ComputeAppIdentifier(path), path, SelectedProcess.DisplayName));
+        _appTraffic!.SetConnections(CreateAppTrafficFilter(path, SelectedProcess));
         _navigationService.NavigateTo(Routes.Connections);
     }
 
@@ -588,9 +588,12 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
     private void OpenAppHistory()
     {
         if (!CanOpenHistory || SelectedProcess?.AppPath is not { } path) return;
-        _appTraffic!.SetHistory(new(AppIdentity.ComputeAppIdentifier(path), path, SelectedProcess.DisplayName));
+        _appTraffic!.SetHistory(CreateAppTrafficFilter(path, SelectedProcess));
         _navigationService.NavigateTo(Routes.History);
     }
+
+    private AppTrafficFilter CreateAppTrafficFilter(string path, ProcessUsageDisplayItem selected) =>
+        new(AppIdentity.ComputeAppIdentifier(path), path, _appGroups.GetValueOrDefault(path)?.DisplayName ?? selected.DisplayName);
 
     [RelayCommand]
     private void ToggleGroup(ProcessUsageDisplayItem? group)
@@ -688,8 +691,22 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
     private void RebuildProcessRows(IReadOnlyList<ProcessUsageDisplayItem> processes,
         IReadOnlyList<ProcessUsageDisplayItem> scoped, bool preserveSelectedPosition)
     {
-        var activePaths = _itemsByProcessId.Values.Select(item => item.AppPath).OfType<string>()
+        var executablePaths = _itemsByProcessId.Values.Select(item => item.GroupableExecutablePath).OfType<string>()
             .ToHashSet(AppTrafficFilter.PathComparer);
+        var activePaths = new HashSet<string>(AppTrafficFilter.PathComparer);
+        foreach (var item in _itemsByProcessId.Values)
+        {
+            if (item.GroupableExecutablePath is not { } path)
+            {
+                item.AppPath = null;
+                continue;
+            }
+            var appPath = AppProcessOwnership.GetOwnerExecutable(path) is { } owner
+                && executablePaths.TryGetValue(owner, out var ownerPath) ? ownerPath : path;
+            item.AppPath = appPath;
+            activePaths.Add(appPath);
+        }
+
         foreach (var path in _appGroups.Keys.Where(path => !activePaths.Contains(path)).ToArray())
         {
             _appGroups.Remove(path);
@@ -734,14 +751,23 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
 
         var sorted = SortItems(topLevel, useRowNames: true).ToList();
         if (_pausedProcessRows is not null) KeepDisplayedOrder(sorted, _pausedProcessRows);
-        var selectedRoot = SelectedProcess;
+        var selection = SelectedProcess;
+        var selectedRoot = selection;
+        var selectedGroupRemoved = selection is { IsAppGroup: true } && !groups.ContainsKey(selection);
         if (selectedRoot is { IsAppGroup: false, AppPath: { } selectedPath })
         {
             selectedRoot = _appGroups.GetValueOrDefault(selectedPath);
         }
+        else if (selectedGroupRemoved && selection is not null)
+        {
+            var helper = processes.FirstOrDefault(process =>
+                AppTrafficFilter.PathComparer.Equals(process.ExecutablePath, selection.ExecutablePath));
+            selectedRoot = helper?.AppPath is { } ownerPath ? _appGroups.GetValueOrDefault(ownerPath) : null;
+        }
         if (preserveSelectedPosition && selectedRoot is not null)
         {
-            var previousIndex = ProcessRows.Where(row => !row.IsAppChild).ToList().IndexOf(selectedRoot);
+            var previousRoot = (selectedGroupRemoved ? selection : null) ?? selectedRoot;
+            var previousIndex = ProcessRows.Where(row => !row.IsAppChild).ToList().IndexOf(previousRoot);
             AnchorRow(sorted, selectedRoot, previousIndex);
         }
 
@@ -763,12 +789,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
             rows.AddRange(children);
         }
 
-        if (SelectedProcess is { IsAppGroup: true } selectedGroup && !groups.ContainsKey(selectedGroup))
-            SelectedProcess = null;
-        if (SelectedProcess is { IsAppGroup: false } member && !rows.Contains(member)
-            && selectedRoot is { IsAppGroup: true } && rows.Contains(selectedRoot))
-            SelectedProcess = selectedRoot;
+        var selectedChildHidden = selection is { IsAppGroup: false } && !rows.Contains(selection)
+            && selectedRoot is { IsAppGroup: true } && groups.ContainsKey(selectedRoot);
         ReconcileVisibleItems(ProcessRows, rows);
+        if (selectedGroupRemoved || selectedChildHidden)
+            SelectedProcess = selectedRoot;
         if (IsUpdatesPaused) _pausedProcessRows ??= rows.ToArray();
     }
 
@@ -901,7 +926,8 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
     public string PrivateMemoryMetric => PrivateMemoryLabel;
     public static string PrivateMemoryLabel => OperatingSystem.IsLinux() ? "Est. private RAM" : "Private commit";
 
-    public string? AppPath => string.IsNullOrWhiteSpace(ExecutablePath) || ServiceHost is not null
+    public string? AppPath { get; internal set; }
+    internal string? GroupableExecutablePath => string.IsNullOrWhiteSpace(ExecutablePath) || ServiceHost is not null
         || WindowsProgram?.SeparateInstances == true || (OperatingSystem.IsWindows() && ServiceHostPresentation.HasHostName(ProcessName))
             ? null : ExecutablePath;
 
@@ -1041,17 +1067,19 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
     {
         IsAppGroup = true;
         ExecutablePath = executablePath;
+        AppPath = executablePath;
     }
 
     internal static ProcessUsageDisplayItem CreateGroup(string executablePath) => new(executablePath);
 
     internal void UpdateGroup(IReadOnlyList<ProcessUsageDisplayItem> members, int matchingMemberCount)
     {
-        var first = members.MinBy(item => item.ProcessId)!;
+        var owner = members.Where(item => AppTrafficFilter.PathComparer.Equals(item.ExecutablePath, ExecutablePath))
+            .MinBy(item => item.ProcessId);
         MemberCount = members.Count;
         MatchingMemberCount = matchingMemberCount;
-        ProcessName = first.ProcessName;
-        WindowsProgram = first.WindowsProgram;
+        ProcessName = owner?.ProcessName ?? AppIdentity.ResolveDisplayName(ExecutablePath, string.Empty);
+        WindowsProgram = owner?.WindowsProgram;
         PrivateBytes = members.Sum(item => Math.Max(0, item.PrivateBytes));
         HasCpuSample = members.Any(item => item.HasCpuSample);
         CpuPercent = members.Where(item => item.HasCpuSample).Sum(item => item.CpuPercent);

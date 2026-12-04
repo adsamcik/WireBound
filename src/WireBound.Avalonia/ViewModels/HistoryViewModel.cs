@@ -58,7 +58,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     }
 
     private IEnumerable<AppOverview> FilteredApps => _appTraffic?.History is { } filter
-        ? _loadedApps.Where(app => app.AppIdentifier == filter.AppIdentifier && filter.MatchesPath(app.ExecutablePath))
+        ? _loadedApps.Where(app => filter.MatchesHistoryApp(app.AppIdentifier, app.ExecutablePath))
         : _loadedApps;
 
     // ── Period selection ────────────────────────────────────────────────────

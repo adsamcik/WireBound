@@ -1,3 +1,5 @@
+using WireBound.Platform.Abstract.Helpers;
+
 namespace WireBound.Avalonia.Services;
 
 public sealed record AppTrafficFilter(string AppIdentifier, string ExecutablePath, string DisplayName)
@@ -5,7 +7,11 @@ public sealed record AppTrafficFilter(string AppIdentifier, string ExecutablePat
     public static StringComparer PathComparer { get; } =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    public bool MatchesPath(string path) => PathComparer.Equals(ExecutablePath, path);
+    public bool MatchesPath(string path) => PathComparer.Equals(ExecutablePath, path)
+        || PathComparer.Equals(ExecutablePath, AppProcessOwnership.GetOwnerExecutable(path));
+
+    public bool MatchesHistoryApp(string appIdentifier, string path) => MatchesPath(path)
+        && appIdentifier == (PathComparer.Equals(ExecutablePath, path) ? AppIdentifier : AppIdentity.ComputeAppIdentifier(path));
 }
 
 /// <summary>Retains the independently clearable app drill-down for each traffic view.</summary>

@@ -4,6 +4,7 @@ using WireBound.Avalonia.ViewModels;
 using WireBound.Core.Helpers;
 using WireBound.Core.Models;
 using WireBound.Core.Services;
+using WireBound.Platform.Abstract.Helpers;
 
 namespace WireBound.Tests.ViewModels;
 
@@ -144,6 +145,26 @@ public class HistoryViewModelTests : IAsyncDisposable
         vm.ClearAppFilterCommand.Execute(null);
         vm.TopApps.Should().HaveCount(12);
         context.Connections.Should().Be(filter);
+    }
+
+    [Test]
+    public async Task SteamFilter_FindsHistoryForTheClientAndItsBundledHelper()
+    {
+        var clientPath = OperatingSystem.IsWindows() ? @"D:\Apps\Steam\steam.exe" : "/opt/Steam/ubuntu12_32/steam";
+        var helperPath = OperatingSystem.IsWindows() ? @"D:\Apps\Steam\bin\cef\cef.win64\steamwebhelper.exe"
+            : "/opt/Steam/ubuntu12_64/steamwebhelper";
+        var otherHelperPath = helperPath.Replace("Steam", "OtherSteam", StringComparison.Ordinal);
+        var client = CreateApp(AppIdentity.ComputeAppIdentifier(clientPath), "Steam", 1024, 0) with { ExecutablePath = clientPath };
+        var helper = CreateApp(AppIdentity.ComputeAppIdentifier(helperPath), "Steam Client WebHelper", 2048, 0) with { ExecutablePath = helperPath };
+        var other = CreateApp(AppIdentity.ComputeAppIdentifier(otherHelperPath), "Other Steam Client WebHelper", 4096, 0) with { ExecutablePath = otherHelperPath };
+        _appOverviewMock.GetOverviewAsync(Arg.Any<DateOnly>(), Arg.Any<DateOnly>(), Arg.Any<CancellationToken>())
+            .Returns(new[] { client, helper, other });
+        var context = new AppTrafficContext();
+        context.SetHistory(new(client.AppIdentifier, clientPath, "Steam"));
+
+        var vm = CreateViewModel(context);
+        await vm.InitializationTask;
+        vm.TopApps.Select(app => app.Name).Should().BeEquivalentTo(["Steam", "Steam Client WebHelper"]);
     }
 
     [Test]

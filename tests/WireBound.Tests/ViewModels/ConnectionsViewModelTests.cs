@@ -120,6 +120,29 @@ public class ConnectionsViewModelTests : IAsyncDisposable
         vm.ConnectionCount.Should().Be(3);
     }
 
+    [Test]
+    public async Task SteamFilter_IncludesBundledHelperConnectionsInTheSummary()
+    {
+        var clientPath = OperatingSystem.IsWindows() ? @"D:\Apps\Steam\steam.exe" : "/opt/Steam/ubuntu12_32/steam";
+        var helperPath = OperatingSystem.IsWindows() ? @"D:\Apps\Steam\bin\cef\cef.win64\steamwebhelper.exe"
+            : "/opt/Steam/ubuntu12_64/steamwebhelper";
+        var client = CreateConnectionStats(localPort: 50001, bytesReceived: 1024);
+        client.ExecutablePath = clientPath;
+        var helper = CreateConnectionStats(localPort: 50002, bytesReceived: 2048);
+        helper.ExecutablePath = helperPath;
+        var otherHelper = CreateConnectionStats(localPort: 50003, bytesReceived: 4096);
+        otherHelper.ExecutablePath = helperPath.Replace("Steam", "OtherSteam", StringComparison.Ordinal);
+        _processNetworkServiceMock.GetConnectionStatsAsync().Returns(new[] { client, helper, otherHelper });
+        var context = new AppTrafficContext();
+        context.SetConnections(new("steam", clientPath, "Steam"));
+
+        var vm = CreateViewModel(context);
+        await vm.InitializationTask;
+        vm.Connections.Should().HaveCount(2);
+        vm.ConnectionCount.Should().Be(2);
+        vm.TotalReceived.Should().Be(Core.Helpers.ByteFormatter.FormatBytes(3072));
+    }
+
     #region Constructor Tests
 
     [Test]

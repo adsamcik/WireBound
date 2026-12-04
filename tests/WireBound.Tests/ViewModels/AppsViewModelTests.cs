@@ -776,6 +776,68 @@ public class AppsViewModelTests : IAsyncDisposable
     }
 
     [Test]
+    public async Task SteamGroup_UsesTheRunningClientFromTheSameInstallation()
+    {
+        _navigationService.CurrentView.Returns(Routes.Apps);
+        var clientPath = OperatingSystem.IsWindows() ? @"D:\Apps\Steam\steam.exe" : "/opt/Steam/ubuntu12_32/steam";
+        var helperPath = OperatingSystem.IsWindows() ? @"D:\Apps\Steam\bin\cef\cef.win64\steamwebhelper.exe"
+            : "/opt/Steam/ubuntu12_64/steamwebhelper";
+        var otherHelperPath = helperPath.Replace("Steam", "OtherSteam", StringComparison.Ordinal);
+        var unrelatedPath = OperatingSystem.IsWindows() ? @"D:\Apps\Steam\steamapps\common\Game\steamwebhelper.exe"
+            : "/opt/Steam/steamapps/common/Game/steamwebhelper";
+        ProcessUsageSnapshot client = new()
+        {
+            ProcessId = 214, ProcessName = "steam", ExecutablePath = clientPath,
+            WindowsProgram = new("Steam", false), HasCpuSample = true, CpuPercent = 1,
+            HasNetworkStats = true, NetworkMeasurement = TrafficMeasurement.Measured, DownloadSpeedBps = 1024
+        };
+        ProcessUsageSnapshot helper = new()
+        {
+            ProcessId = 101, ProcessName = "steamwebhelper", ExecutablePath = helperPath,
+            WindowsProgram = new("Steam Client WebHelper", false), HasCpuSample = true, CpuPercent = 4,
+            HasNetworkStats = true, NetworkMeasurement = TrafficMeasurement.Measured, DownloadSpeedBps = 3072
+        };
+        ConfigureCapture(client, helper,
+            new() { ProcessId = 303, ProcessName = "steamwebhelper", ExecutablePath = otherHelperPath },
+            new() { ProcessId = 401, ProcessName = "steamwebhelper", ExecutablePath = unrelatedPath });
+        var context = new AppTrafficContext();
+        using var vm = new AppsViewModel(_dispatcher, _processUsageService, _navigationService, timeProvider: _timeProvider,
+            appTraffic: context, processNetwork: Substitute.For<IProcessNetworkService>());
+        await vm.InitializationTask;
+
+        vm.ProcessRows.Select(row => row.ExecutablePath).Should().BeEquivalentTo([clientPath, otherHelperPath, unrelatedPath]);
+        var group = vm.ProcessRows.Single(row => row.ExecutablePath == clientPath);
+        group.DisplayName.Should().Be("Steam");
+        group.CpuPercent.Should().Be(5);
+        group.DownloadSpeedBps.Should().Be(4096);
+        vm.ToggleGroupCommand.Execute(group);
+        vm.ProcessRows.Where(row => row.IsAppChild).Select(row => row.ProcessId).Should().BeEquivalentTo([101, 214]);
+
+        var helperRow = vm.ProcessRows.Single(row => row.IsAppChild && row.ProcessId == 101);
+        vm.SelectedProcess = helperRow;
+        vm.OpenAppConnectionsCommand.Execute(null);
+        context.Connections!.ExecutablePath.Should().Be(clientPath);
+        context.Connections.DisplayName.Should().Be("Steam");
+        if (vm.CanOpenHistory)
+        {
+            vm.OpenAppHistoryCommand.Execute(null);
+            context.History.Should().Be(context.Connections);
+        }
+
+        ConfigureCapture(helper);
+        await vm.RefreshCommand.ExecuteAsync(null);
+        var helperGroup = vm.ProcessRows.Single(row => row.IsAppGroup);
+        helperGroup.ExecutablePath.Should().Be(helperPath);
+        vm.SelectedProcess.Should().BeSameAs(helperRow);
+
+        vm.SelectedProcess = helperGroup;
+        ConfigureCapture(client, helper);
+        await vm.RefreshCommand.ExecuteAsync(null);
+        vm.SelectedProcess.Should().BeSameAs(vm.ProcessRows.Single(row => row.IsAppGroup));
+        vm.SelectedProcess!.ExecutablePath.Should().Be(clientPath);
+    }
+
+    [Test]
     public async Task AppActions_ScopeTrafficViewsByExecutableIdentity()
     {
         _currentRoute = Routes.Apps;

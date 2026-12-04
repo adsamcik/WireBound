@@ -404,6 +404,7 @@ public partial class App : Application
         services.AddSingleton<OverviewViewModel>();
         services.AddSingleton<ChartsViewModel>();
         services.AddSingleton<SettingsViewModel>();
+        services.AddSingleton<ProcessColumnPreferences>();
         services.AddSingleton<AppsViewModel>();
         services.AddSingleton<MemoryViewModel>();
         services.AddSingleton<ConnectionsViewModel>();

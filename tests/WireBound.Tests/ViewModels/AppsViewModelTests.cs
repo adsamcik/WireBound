@@ -401,14 +401,85 @@ public class AppsViewModelTests : IAsyncDisposable
     }
 
     [Test]
+    public async Task ColumnPicker_RestoresLastSelectionAndFallsBackToAVisibleSort()
+    {
+        NavigateTo(Routes.Apps);
+        var folder = Directory.CreateTempSubdirectory("wirebound-process-columns");
+        try
+        {
+            var path = Path.Combine(folder.FullName, "columns.txt");
+            var viewModel = CreateViewModel(new ProcessColumnPreferences(path));
+            await viewModel.ColumnPreferencesTask;
+
+            viewModel.PidColumn.IsVisible.Should().BeFalse();
+            viewModel.CpuColumn.IsVisible.Should().BeTrue();
+            viewModel.SessionColumn.IsVisible.Should().BeTrue();
+
+            var showPid = viewModel.ToggleProcessColumnCommand.ExecuteAsync(viewModel.PidColumn);
+            var hideCpu = viewModel.ToggleProcessColumnCommand.ExecuteAsync(viewModel.CpuColumn);
+            await viewModel.DisposeAsync();
+            (showPid.IsCompletedSuccessfully && hideCpu.IsCompletedSuccessfully).Should().BeTrue();
+
+            viewModel.NameColumn.IsActiveSort.Should().BeTrue();
+            viewModel.SortDescending.Should().BeFalse();
+
+            var reopened = CreateViewModel(new ProcessColumnPreferences(path));
+            await reopened.ColumnPreferencesTask;
+            reopened.PidColumn.IsVisible.Should().BeTrue();
+            reopened.CpuColumn.IsVisible.Should().BeFalse();
+            reopened.SessionColumn.IsVisible.Should().BeTrue();
+            reopened.NameColumn.IsActiveSort.Should().BeTrue();
+
+            foreach (var column in reopened.MetricColumns.Where(option => option.IsVisible).ToArray())
+            {
+                await reopened.ToggleProcessColumnCommand.ExecuteAsync(column);
+            }
+
+            var nameOnly = CreateViewModel(new ProcessColumnPreferences(path));
+            await nameOnly.ColumnPreferencesTask;
+            nameOnly.MetricColumns.Should().OnlyContain(column => !column.IsVisible);
+            nameOnly.NameColumn.IsActiveSort.Should().BeTrue();
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task AdditionalColumns_SortByNumericValuesAndKeepUnavailableTrafficLast()
+    {
+        NavigateTo(Routes.Apps);
+        ConfigureCapture(
+            CreateSnapshot(4, "unavailable", privateBytes: 300, sessionBytesSent: 999),
+            CreateSnapshot(15, "higher", privateBytes: 200, sessionBytesReceived: 60, sessionBytesSent: 60, hasNetworkStats: true),
+            CreateSnapshot(7, "lower", privateBytes: 100, sessionBytesReceived: 100, hasNetworkStats: true));
+        var viewModel = CreateViewModel();
+        await viewModel.InitializationTask;
+
+        viewModel.ToggleSortCommand.Execute(ProcessUsageSortColumn.Session);
+        viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(15, 7, 4);
+        viewModel.ToggleSortCommand.Execute(ProcessUsageSortColumn.Session);
+        viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(7, 15, 4);
+
+        await viewModel.ToggleProcessColumnCommand.ExecuteAsync(viewModel.PidColumn);
+        viewModel.ToggleSortCommand.Execute(ProcessUsageSortColumn.Pid);
+        viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(4, 7, 15);
+
+        await viewModel.ToggleProcessColumnCommand.ExecuteAsync(viewModel.PrivateMemoryColumn);
+        viewModel.ToggleSortCommand.Execute(ProcessUsageSortColumn.PrivateMemory);
+        viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(4, 15, 7);
+    }
+
+    [Test]
     public async Task ToggleSortCommand_SortsByNameThenNetworkDownload()
     {
         // Arrange
         _currentRoute = Routes.Apps;
         ConfigureCapture(
-            CreateSnapshot(processId: 1, processName: "zulu", executablePath: "/opt/zulu/zulu", downloadSpeedBps: 1 * Mebibyte),
-            CreateSnapshot(processId: 2, processName: "alpha", executablePath: "/opt/alpha/alpha", downloadSpeedBps: 3 * Mebibyte),
-            CreateSnapshot(processId: 3, processName: "bravo", executablePath: "/opt/bravo/bravo", downloadSpeedBps: 2 * Mebibyte));
+            CreateSnapshot(processId: 1, processName: "zulu", executablePath: "/opt/zulu/zulu", downloadSpeedBps: 4 * Mebibyte, hasNetworkStats: true),
+            CreateSnapshot(processId: 2, processName: "alpha", executablePath: "/opt/alpha/alpha", downloadSpeedBps: 3 * Mebibyte, hasNetworkStats: true),
+            CreateSnapshot(processId: 3, processName: "bravo", executablePath: "/opt/bravo/bravo", downloadSpeedBps: 2 * Mebibyte, hasNetworkStats: true));
 
         var viewModel = CreateViewModel();
         await WaitUntilAsync(() => viewModel.ProcessItems.Count == 3);
@@ -419,8 +490,8 @@ public class AppsViewModelTests : IAsyncDisposable
         // Assert
         viewModel.SortColumn.Should().Be(ProcessUsageSortColumn.Name);
         viewModel.SortDescending.Should().BeFalse();
-        viewModel.IsNameSort.Should().BeTrue();
-        viewModel.IsCpuSort.Should().BeFalse();
+        viewModel.NameColumn.IsActiveSort.Should().BeTrue();
+        viewModel.CpuColumn.IsActiveSort.Should().BeFalse();
         viewModel.ProcessItems.Select(item => item.ProcessName)
             .Should().Equal("alpha", "bravo", "zulu");
 
@@ -430,10 +501,10 @@ public class AppsViewModelTests : IAsyncDisposable
         // Assert
         viewModel.SortColumn.Should().Be(ProcessUsageSortColumn.Download);
         viewModel.SortDescending.Should().BeTrue();
-        viewModel.IsNameSort.Should().BeFalse();
-        viewModel.IsDownloadSort.Should().BeTrue();
+        viewModel.NameColumn.IsActiveSort.Should().BeFalse();
+        viewModel.DownloadColumn.IsActiveSort.Should().BeTrue();
         viewModel.ProcessItems.Select(item => item.ProcessName)
-            .Should().Equal("alpha", "bravo", "zulu");
+            .Should().Equal("zulu", "alpha", "bravo");
     }
 
     [Test]
@@ -695,14 +766,15 @@ public class AppsViewModelTests : IAsyncDisposable
         return ValueTask.CompletedTask;
     }
 
-    private AppsViewModel CreateViewModel()
+    private AppsViewModel CreateViewModel(ProcessColumnPreferences? columnPreferences = null)
     {
         var viewModel = new AppsViewModel(
             _dispatcher,
             _processUsageService,
             _navigationService,
             logger: _logger,
-            timeProvider: _timeProvider);
+            timeProvider: _timeProvider,
+            columnPreferences: columnPreferences);
         _createdViewModels.Add(viewModel);
         return viewModel;
     }

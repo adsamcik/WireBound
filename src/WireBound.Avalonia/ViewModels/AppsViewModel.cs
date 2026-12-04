@@ -17,7 +17,7 @@ namespace WireBound.Avalonia.ViewModels;
 /// active while either the unified dashboard or the full Processes page is
 /// visible, and stops for every other route.
 /// </summary>
-public sealed partial class AppsViewModel : ObservableObject, IDisposable
+public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyncDisposable
 {
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(2);
 
@@ -153,18 +153,6 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         ? $"Updated {timestamp:HH:mm:ss}"
         : "Waiting for first sample…";
 
-    public string NameSortGlyph => GetSortGlyph(ProcessUsageSortColumn.Name);
-    public string CpuSortGlyph => GetSortGlyph(ProcessUsageSortColumn.Cpu);
-    public string MemorySortGlyph => GetSortGlyph(ProcessUsageSortColumn.Memory);
-    public string DownloadSortGlyph => GetSortGlyph(ProcessUsageSortColumn.Download);
-    public string UploadSortGlyph => GetSortGlyph(ProcessUsageSortColumn.Upload);
-
-    public bool IsNameSort => SortColumn == ProcessUsageSortColumn.Name;
-    public bool IsCpuSort => SortColumn == ProcessUsageSortColumn.Cpu;
-    public bool IsMemorySort => SortColumn == ProcessUsageSortColumn.Memory;
-    public bool IsDownloadSort => SortColumn == ProcessUsageSortColumn.Download;
-    public bool IsUploadSort => SortColumn == ProcessUsageSortColumn.Upload;
-
     public AppsViewModel(
         IUiDispatcher dispatcher,
         IProcessUsageService processUsageService,
@@ -174,7 +162,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         ISystemMonitorService? systemMonitor = null,
         INetworkMonitorService? networkMonitor = null,
         ProcessContextService? processContext = null,
-        IWorkloadHostProvider? workloadHosts = null)
+        IWorkloadHostProvider? workloadHosts = null,
+        ProcessColumnPreferences? columnPreferences = null)
     {
         _dispatcher = dispatcher;
         _processUsageService = processUsageService;
@@ -186,6 +175,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         _workloadHosts = workloadHosts;
         _timeProvider = timeProvider ?? TimeProvider.System;
         if (_processContext is not null) _processContext.Changed += OnProcessContextChanged;
+        InitializeColumns(columnPreferences);
 
         IsPageActive = IsProcessSurface(_navigationService.CurrentView);
         _refreshTimer = _timeProvider.CreateTimer(
@@ -206,6 +196,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
 
         ToggleUpdatesPausedCommand.NotifyCanExecuteChanged();
+        if (route == Routes.Apps) EnsureProcessSortVisible();
+
         var shouldBeActive = IsProcessSurface(route);
         if (shouldBeActive == IsPageActive)
         {
@@ -255,8 +247,19 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (_navigationService.CurrentView == Routes.Apps && !IsSortColumnVisible(column))
+        {
+            column = CpuColumn.IsVisible ? ProcessUsageSortColumn.Cpu : ProcessUsageSortColumn.Name;
+            descending = CpuColumn.IsVisible;
+        }
+
         SortColumn = column;
         SortDescending = descending;
+        if (_pausedOrder is not null)
+        {
+            _pausedOrder = SortItems(_pausedOrder).ToList();
+        }
+
         NotifySortGlyphsChanged();
         RebuildVisibleItems();
     }
@@ -564,18 +567,10 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void ToggleSort(ProcessUsageSortColumn column)
     {
-        if (SortColumn == column)
-        {
-            SortDescending = !SortDescending;
-        }
-        else
-        {
-            SortColumn = column;
-            SortDescending = column != ProcessUsageSortColumn.Name;
-        }
-
-        NotifySortGlyphsChanged();
-        RebuildVisibleItems();
+        var descending = SortColumn == column
+            ? !SortDescending
+            : column is not (ProcessUsageSortColumn.Name or ProcessUsageSortColumn.Pid);
+        SetSort(column, descending);
     }
 
     private void RebuildVisibleItems(bool preserveSelectedPosition = false)
@@ -666,15 +661,12 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             ProcessUsageSortColumn.Name => SortDescending
                 ? items.OrderByDescending(item => item.DisplayName, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.ProcessId)
                 : items.OrderBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.ProcessId),
-            ProcessUsageSortColumn.Memory => SortDescending
-                ? items.OrderByDescending(item => item.WorkingSetBytes).ThenBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase)
-                : items.OrderBy(item => item.WorkingSetBytes).ThenBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase),
-            ProcessUsageSortColumn.Download => SortDescending
-                ? items.OrderByDescending(item => item.DownloadSpeedBps).ThenBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase)
-                : items.OrderBy(item => item.DownloadSpeedBps).ThenBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase),
-            ProcessUsageSortColumn.Upload => SortDescending
-                ? items.OrderByDescending(item => item.UploadSpeedBps).ThenBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase)
-                : items.OrderBy(item => item.UploadSpeedBps).ThenBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase),
+            ProcessUsageSortColumn.Memory => SortMetric(items, item => item.WorkingSetBytes),
+            ProcessUsageSortColumn.PrivateMemory => SortMetric(items, item => item.PrivateBytes),
+            ProcessUsageSortColumn.Download => SortMetric(items, item => item.HasNetworkStats ? item.DownloadSpeedBps : null),
+            ProcessUsageSortColumn.Upload => SortMetric(items, item => item.HasNetworkStats ? item.UploadSpeedBps : null),
+            ProcessUsageSortColumn.Session => SortMetric(items, item => item.SessionTotalBytes),
+            ProcessUsageSortColumn.Pid => SortMetric(items, item => item.ProcessId),
             _ => SortCpu(items)
         };
     }
@@ -692,28 +684,19 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 .ThenBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase);
     }
 
-    private string GetSortGlyph(ProcessUsageSortColumn column)
+    private IEnumerable<ProcessUsageDisplayItem> SortMetric(
+        IEnumerable<ProcessUsageDisplayItem> items, Func<ProcessUsageDisplayItem, long?> metric)
     {
-        return SortColumn == column ? (SortDescending ? "▼" : "▲") : string.Empty;
+        // Unavailable measurements stay below sampled values in either direction.
+        var availableFirst = items.OrderByDescending(item => metric(item).HasValue);
+        var ordered = SortDescending ? availableFirst.ThenByDescending(metric) : availableFirst.ThenBy(metric);
+        return ordered.ThenBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.ProcessId);
     }
 
-    private void NotifySortGlyphsChanged()
+    public async ValueTask DisposeAsync()
     {
-        if (_pausedOrder is not null)
-        {
-            _pausedOrder = SortItems(_pausedOrder).ToList();
-        }
-
-        OnPropertyChanged(nameof(NameSortGlyph));
-        OnPropertyChanged(nameof(CpuSortGlyph));
-        OnPropertyChanged(nameof(MemorySortGlyph));
-        OnPropertyChanged(nameof(DownloadSortGlyph));
-        OnPropertyChanged(nameof(UploadSortGlyph));
-        OnPropertyChanged(nameof(IsNameSort));
-        OnPropertyChanged(nameof(IsCpuSort));
-        OnPropertyChanged(nameof(IsMemorySort));
-        OnPropertyChanged(nameof(IsDownloadSort));
-        OnPropertyChanged(nameof(IsUploadSort));
+        Dispose();
+        await _columnSaveTask.ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -860,9 +843,10 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
     public string UploadDisplay => HasNetworkStats ? ByteFormatter.FormatSpeed(UploadSpeedBps) : "—";
     public string SessionDownloadDisplay => HasNetworkStats ? ByteFormatter.FormatBytes(Math.Max(0, SessionBytesReceived)) : "—";
     public string SessionUploadDisplay => HasNetworkStats ? ByteFormatter.FormatBytes(Math.Max(0, SessionBytesSent)) : "—";
-    public string SessionTotalDisplay => HasNetworkStats
-        ? ByteFormatter.FormatBytes(Math.Max(0, SessionBytesReceived) + Math.Max(0, SessionBytesSent))
-        : "—";
+    public long? SessionTotalBytes => HasNetworkStats
+        ? Math.Max(0, SessionBytesReceived) + Math.Max(0, SessionBytesSent)
+        : null;
+    public string SessionTotalDisplay => SessionTotalBytes is { } bytes ? ByteFormatter.FormatBytes(bytes) : "—";
     public bool IsSystemProcess => ServiceHost is not null || (WindowsProgram?.IsSystemProcess ?? (string.IsNullOrWhiteSpace(ExecutablePath)
                                    || string.Equals(ProcessName, "System", StringComparison.OrdinalIgnoreCase)
                                    || string.Equals(ProcessName, "Idle", StringComparison.OrdinalIgnoreCase)));
@@ -910,5 +894,8 @@ public enum ProcessUsageSortColumn
     Cpu,
     Memory,
     Download,
-    Upload
+    Upload,
+    Session,
+    PrivateMemory,
+    Pid
 }

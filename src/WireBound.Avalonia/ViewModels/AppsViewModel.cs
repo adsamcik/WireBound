@@ -7,6 +7,7 @@ using WireBound.Core.Helpers;
 using WireBound.Core.Models;
 using WireBound.Core.Services;
 using WireBound.Avalonia.Services;
+using WireBound.Platform.Abstract.Helpers;
 using WireBound.Platform.Abstract.Services;
 using WireBound.Platform.Abstract.Models;
 
@@ -30,8 +31,14 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
     private readonly ProcessContextService? _processContext;
     private readonly IWorkloadHostProvider? _workloadHosts;
     private readonly TimeProvider _timeProvider;
+    private readonly AppTrafficContext? _appTraffic;
+    private readonly IProcessNetworkService? _processNetwork;
     private readonly Dictionary<int, ProcessUsageDisplayItem> _itemsByProcessId = [];
+    private readonly Dictionary<string, ProcessUsageDisplayItem> _appGroups = new(AppTrafficFilter.PathComparer);
+    private readonly HashSet<string> _searchCollapsedGroups = new(AppTrafficFilter.PathComparer);
+
     private List<ProcessUsageDisplayItem>? _pausedOrder;
+    private ProcessUsageDisplayItem[]? _pausedProcessRows;
     private DisplaySnapshot? _pendingSnapshot;
     private bool _captureFailedWhilePaused;
 
@@ -50,6 +57,16 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
 
     [ObservableProperty]
     private BatchObservableCollection<ProcessUsageDisplayItem> _processItems = new();
+
+    public BatchObservableCollection<ProcessUsageDisplayItem> ProcessRows { get; } = new();
+
+    public bool CanOpenConnections => _appTraffic is not null && SelectedProcess?.AppPath is not null
+        && ConnectionIdentityAvailable;
+
+    private bool ConnectionIdentityAvailable => !OperatingSystem.IsLinux() || _processNetwork is { HasRequiredPrivileges: false };
+
+    public bool CanOpenHistory => _appTraffic is not null && SelectedProcess?.AppPath is not null
+        && !OperatingSystem.IsLinux();
 
     [ObservableProperty]
     private string _searchText = string.Empty;
@@ -163,7 +180,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         INetworkMonitorService? networkMonitor = null,
         ProcessContextService? processContext = null,
         IWorkloadHostProvider? workloadHosts = null,
-        ProcessColumnPreferences? columnPreferences = null)
+        ProcessColumnPreferences? columnPreferences = null,
+        AppTrafficContext? appTraffic = null,
+        IProcessNetworkService? processNetwork = null)
     {
         _dispatcher = dispatcher;
         _processUsageService = processUsageService;
@@ -174,6 +193,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         _processContext = processContext;
         _workloadHosts = workloadHosts;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _appTraffic = appTraffic;
+        _processNetwork = processNetwork;
         if (_processContext is not null) _processContext.Changed += OnProcessContextChanged;
         InitializeColumns(columnPreferences);
 
@@ -201,6 +222,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         var shouldBeActive = IsProcessSurface(route);
         if (shouldBeActive == IsPageActive)
         {
+            if (route == Routes.Apps) RebuildVisibleItems(preserveSelectedPosition: true);
             return;
         }
 
@@ -258,6 +280,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         if (_pausedOrder is not null)
         {
             _pausedOrder = SortItems(_pausedOrder).ToList();
+            _pausedProcessRows = null;
         }
 
         NotifySortGlyphsChanged();
@@ -309,16 +332,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         _pausedOrder = SortItems(_itemsByProcessId.Values).ToList();
         // The inspector can shift the live order. Keep the order actually shown,
         // while allowing filters to reveal other rows from the same snapshot.
-        var visibleItems = ProcessItems.ToHashSet();
-        var visibleIndex = 0;
-        for (var index = 0; index < _pausedOrder.Count; index++)
-        {
-            if (visibleItems.Contains(_pausedOrder[index]))
-            {
-                _pausedOrder[index] = ProcessItems[visibleIndex++];
-            }
-        }
-
+        KeepDisplayedOrder(_pausedOrder, ProcessItems);
+        _pausedProcessRows = ProcessRows.ToArray();
         IsUpdatesPaused = true;
     }
 
@@ -327,6 +342,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         var pending = _pendingSnapshot;
         var captureFailed = _captureFailedWhilePaused;
         _pausedOrder = null;
+        _pausedProcessRows = null;
         _pendingSnapshot = null;
         _captureFailedWhilePaused = false;
         IsUpdatesPaused = false;
@@ -495,7 +511,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         {
             _itemsByProcessId.Remove(processId);
         }
-        if (SelectedProcess is { } selected &&
+        if (SelectedProcess is { IsAppGroup: false } selected &&
             (!_itemsByProcessId.TryGetValue(selected.ProcessId, out var current) || !ReferenceEquals(current, selected)))
         {
             SelectedProcess = null;
@@ -517,6 +533,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
 
     partial void OnSearchTextChanged(string value)
     {
+        _searchCollapsedGroups.Clear();
         OnPropertyChanged(nameof(HasSearchText));
         OnPropertyChanged(nameof(HasActiveProcessFilter));
         RebuildVisibleItems();
@@ -550,7 +567,54 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
     partial void OnLastUpdatedChanged(DateTime? value) => OnPropertyChanged(nameof(LastUpdatedLabel));
     partial void OnCaptureErrorChanged(string? value) => OnPropertyChanged(nameof(LastUpdatedLabel));
     partial void OnVisibleProcessCountChanged(int value) => OnPropertyChanged(nameof(HasVisibleProcesses));
-    partial void OnSelectedProcessChanged(ProcessUsageDisplayItem? value) => OnPropertyChanged(nameof(HasSelectedProcess));
+    partial void OnSelectedProcessChanged(ProcessUsageDisplayItem? value) => NotifySelectedProcessChanged();
+
+    private void NotifySelectedProcessChanged()
+    {
+        OnPropertyChanged(nameof(HasSelectedProcess));
+        OnPropertyChanged(nameof(CanOpenConnections));
+        OnPropertyChanged(nameof(CanOpenHistory));
+    }
+
+    [RelayCommand]
+    private void OpenAppConnections()
+    {
+        if (!CanOpenConnections || SelectedProcess?.AppPath is not { } path) return;
+        _appTraffic!.SetConnections(new(AppIdentity.ComputeAppIdentifier(path), path, SelectedProcess.DisplayName));
+        _navigationService.NavigateTo(Routes.Connections);
+    }
+
+    [RelayCommand]
+    private void OpenAppHistory()
+    {
+        if (!CanOpenHistory || SelectedProcess?.AppPath is not { } path) return;
+        _appTraffic!.SetHistory(new(AppIdentity.ComputeAppIdentifier(path), path, SelectedProcess.DisplayName));
+        _navigationService.NavigateTo(Routes.History);
+    }
+
+    [RelayCommand]
+    private void ToggleGroup(ProcessUsageDisplayItem? group)
+    {
+        if (group is not { IsAppGroup: true }) return;
+        var path = group.ExecutablePath;
+        if (group.IsExpanded && SelectedProcess is { IsAppGroup: false } selected
+            && AppTrafficFilter.PathComparer.Equals(selected.AppPath, path))
+        {
+            SelectedProcess = group;
+        }
+
+        if (HasSearchText)
+        {
+            if (group.IsExpanded) _searchCollapsedGroups.Add(path);
+            else _searchCollapsedGroups.Remove(path);
+        }
+        else
+        {
+            group.UserExpanded = !group.IsExpanded;
+        }
+
+        RebuildVisibleItems(preserveSelectedPosition: true);
+    }
 
     [RelayCommand]
     private void ClearSearch() => SearchText = string.Empty;
@@ -594,10 +658,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
             visible = visible.Where(item => !item.IsSystemProcess);
         }
 
-        if (!string.IsNullOrWhiteSpace(SearchText))
+        var scoped = visible.ToList();
+        if (HasSearchText)
         {
             var term = SearchText.Trim();
-            visible = visible.Where(item => item.Matches(term));
+            visible = scoped.Where(item => item.Matches(term));
         }
 
         var sorted = (_pausedOrder is null ? SortItems(visible) : visible).ToList();
@@ -608,65 +673,172 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         // focus from chasing a moving row while its values continue to update.
         if (preserveSelectedPosition && SelectedProcess is { } selected)
         {
-            var previousIndex = ProcessItems.IndexOf(selected);
-            var sortedIndex = sorted.IndexOf(selected);
-            if (previousIndex >= 0 && sortedIndex >= 0 && previousIndex != sortedIndex)
-            {
-                sorted.RemoveAt(sortedIndex);
-                sorted.Insert(Math.Min(previousIndex, sorted.Count), selected);
-            }
+            AnchorRow(sorted, selected, ProcessItems.IndexOf(selected));
         }
 
-        ReconcileVisibleItems(sorted);
+        ReconcileVisibleItems(ProcessItems, sorted);
+        if (_navigationService.CurrentView == Routes.Apps)
+            RebuildProcessRows(sorted, scoped, preserveSelectedPosition);
+        NotifySelectedProcessChanged();
 
         VisibleProcessCount = sorted.Count;
         OnPropertyChanged(nameof(EmptyLabel));
     }
 
-    private void ReconcileVisibleItems(IReadOnlyList<ProcessUsageDisplayItem> sorted)
+    private void RebuildProcessRows(IReadOnlyList<ProcessUsageDisplayItem> processes,
+        IReadOnlyList<ProcessUsageDisplayItem> scoped, bool preserveSelectedPosition)
+    {
+        var activePaths = _itemsByProcessId.Values.Select(item => item.AppPath).OfType<string>()
+            .ToHashSet(AppTrafficFilter.PathComparer);
+        foreach (var path in _appGroups.Keys.Where(path => !activePaths.Contains(path)).ToArray())
+        {
+            _appGroups.Remove(path);
+            _searchCollapsedGroups.Remove(path);
+        }
+
+        var groups = new Dictionary<ProcessUsageDisplayItem, List<ProcessUsageDisplayItem>>();
+        var topLevel = new List<ProcessUsageDisplayItem>();
+        foreach (var process in processes)
+        {
+            process.IsAppChild = process.AppPath is not null;
+            if (process.AppPath is not { } path)
+            {
+                topLevel.Add(process);
+                continue;
+            }
+
+            if (!_appGroups.TryGetValue(path, out var group))
+            {
+                group = ProcessUsageDisplayItem.CreateGroup(path);
+                _appGroups.Add(path, group);
+            }
+
+            if (!groups.TryGetValue(group, out var members))
+            {
+                members = [];
+                groups.Add(group, members);
+                topLevel.Add(group);
+            }
+            members.Add(process);
+        }
+
+        var scopedGroups = scoped.Where(process => process.AppPath is not null)
+            .ToLookup(process => process.AppPath!, AppTrafficFilter.PathComparer);
+        foreach (var (group, members) in groups)
+        {
+            group.UpdateGroup(scopedGroups[group.ExecutablePath].ToArray(), members.Count);
+            group.IsExpanded = HasSearchText
+                ? !_searchCollapsedGroups.Contains(group.ExecutablePath)
+                : group.UserExpanded || (SelectedProcess is { IsAppGroup: false } selected && members.Contains(selected));
+        }
+
+        var sorted = SortItems(topLevel, useRowNames: true).ToList();
+        if (_pausedProcessRows is not null) KeepDisplayedOrder(sorted, _pausedProcessRows);
+        var selectedRoot = SelectedProcess;
+        if (selectedRoot is { IsAppGroup: false, AppPath: { } selectedPath })
+        {
+            selectedRoot = _appGroups.GetValueOrDefault(selectedPath);
+        }
+        if (preserveSelectedPosition && selectedRoot is not null)
+        {
+            var previousIndex = ProcessRows.Where(row => !row.IsAppChild).ToList().IndexOf(selectedRoot);
+            AnchorRow(sorted, selectedRoot, previousIndex);
+        }
+
+        var rows = new List<ProcessUsageDisplayItem>();
+        foreach (var root in sorted)
+        {
+            rows.Add(root);
+            if (!root.IsExpanded || !groups.TryGetValue(root, out var members)) continue;
+
+            var children = SortItems(members, useRowNames: true).ToList();
+            if (_pausedProcessRows is not null) KeepDisplayedOrder(children, _pausedProcessRows);
+            if (preserveSelectedPosition && SelectedProcess is { IsAppChild: true } child && root == selectedRoot)
+            {
+                var oldIndex = ProcessRows.IndexOf(child);
+                var oldRootIndex = ProcessRows.IndexOf(root);
+                if (oldIndex > oldRootIndex && oldRootIndex >= 0)
+                    AnchorRow(children, child, oldIndex - oldRootIndex - 1);
+            }
+            rows.AddRange(children);
+        }
+
+        if (SelectedProcess is { IsAppGroup: true } selectedGroup && !groups.ContainsKey(selectedGroup))
+            SelectedProcess = null;
+        if (SelectedProcess is { IsAppGroup: false } member && !rows.Contains(member)
+            && selectedRoot is { IsAppGroup: true } && rows.Contains(selectedRoot))
+            SelectedProcess = selectedRoot;
+        ReconcileVisibleItems(ProcessRows, rows);
+        if (IsUpdatesPaused) _pausedProcessRows ??= rows.ToArray();
+    }
+
+    private static void KeepDisplayedOrder(List<ProcessUsageDisplayItem> sorted, IEnumerable<ProcessUsageDisplayItem> displayed)
+    {
+        var current = sorted.ToHashSet();
+        var retained = displayed.Where(current.Contains).ToArray();
+        var retainedSet = retained.ToHashSet();
+        var next = 0;
+        for (var index = 0; index < sorted.Count; index++)
+        {
+            if (retainedSet.Contains(sorted[index])) sorted[index] = retained[next++];
+        }
+    }
+
+    private static void AnchorRow(List<ProcessUsageDisplayItem> sorted, ProcessUsageDisplayItem selected, int previousIndex)
+    {
+        var sortedIndex = sorted.IndexOf(selected);
+        if (previousIndex < 0 || sortedIndex < 0 || previousIndex == sortedIndex) return;
+        sorted.RemoveAt(sortedIndex);
+        sorted.Insert(Math.Min(previousIndex, sorted.Count), selected);
+    }
+
+    private static void ReconcileVisibleItems(
+        BatchObservableCollection<ProcessUsageDisplayItem> items, IReadOnlyList<ProcessUsageDisplayItem> sorted)
     {
         var desiredItems = new HashSet<ProcessUsageDisplayItem>(sorted);
-        for (var index = ProcessItems.Count - 1; index >= 0; index--)
+        for (var index = items.Count - 1; index >= 0; index--)
         {
-            if (!desiredItems.Contains(ProcessItems[index]))
+            if (!desiredItems.Contains(items[index]))
             {
-                ProcessItems.RemoveAt(index);
+                items.RemoveAt(index);
             }
         }
 
         for (var targetIndex = 0; targetIndex < sorted.Count; targetIndex++)
         {
             var desiredItem = sorted[targetIndex];
-            if (targetIndex < ProcessItems.Count && ReferenceEquals(ProcessItems[targetIndex], desiredItem))
+            if (targetIndex < items.Count && ReferenceEquals(items[targetIndex], desiredItem))
             {
                 continue;
             }
 
-            var currentIndex = ProcessItems.IndexOf(desiredItem);
+            var currentIndex = items.IndexOf(desiredItem);
             if (currentIndex >= 0)
             {
-                ProcessItems.Move(currentIndex, targetIndex);
+                items.Move(currentIndex, targetIndex);
             }
             else
             {
-                ProcessItems.Insert(targetIndex, desiredItem);
+                items.Insert(targetIndex, desiredItem);
             }
         }
     }
 
-    private IEnumerable<ProcessUsageDisplayItem> SortItems(IEnumerable<ProcessUsageDisplayItem> items)
+    private IEnumerable<ProcessUsageDisplayItem> SortItems(IEnumerable<ProcessUsageDisplayItem> items, bool useRowNames = false)
     {
+        string Name(ProcessUsageDisplayItem item) => useRowNames ? item.RowName : item.DisplayName;
+
         return SortColumn switch
         {
             ProcessUsageSortColumn.Name => SortDescending
-                ? items.OrderByDescending(item => item.DisplayName, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.ProcessId)
-                : items.OrderBy(item => item.DisplayName, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.ProcessId),
-            ProcessUsageSortColumn.Memory => SortMetric(items, item => item.WorkingSetBytes),
+                ? items.OrderByDescending(Name, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.ProcessId)
+                : items.OrderBy(Name, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.ProcessId),
+            ProcessUsageSortColumn.Memory => SortMetric(items, item => item.IsAppGroup ? null : item.WorkingSetBytes),
             ProcessUsageSortColumn.PrivateMemory => SortMetric(items, item => item.PrivateBytes),
-            ProcessUsageSortColumn.Download => SortMetric(items, item => item.HasNetworkStats ? item.DownloadSpeedBps : null),
-            ProcessUsageSortColumn.Upload => SortMetric(items, item => item.HasNetworkStats ? item.UploadSpeedBps : null),
+            ProcessUsageSortColumn.Download => SortMetric(items, item => item.HasNetworkRates ? item.DownloadSpeedBps : null),
+            ProcessUsageSortColumn.Upload => SortMetric(items, item => item.HasNetworkRates ? item.UploadSpeedBps : null),
             ProcessUsageSortColumn.Session => SortMetric(items, item => item.SessionTotalBytes),
-            ProcessUsageSortColumn.Pid => SortMetric(items, item => item.ProcessId),
+            ProcessUsageSortColumn.Pid => SortMetric(items, item => item.IsAppGroup ? null : item.ProcessId),
             _ => SortCpu(items)
         };
     }
@@ -724,6 +896,34 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
 {
     public int ProcessId { get; }
     public long StartMarker { get; }
+    public bool IsAppGroup { get; }
+    internal bool UserExpanded { get; set; }
+    public string PrivateMemoryMetric => PrivateMemoryLabel;
+    public static string PrivateMemoryLabel => OperatingSystem.IsLinux() ? "Est. private RAM" : "Private commit";
+
+    public string? AppPath => string.IsNullOrWhiteSpace(ExecutablePath) || ServiceHost is not null
+        || WindowsProgram?.SeparateInstances == true || (OperatingSystem.IsWindows() && ServiceHostPresentation.HasHostName(ProcessName))
+            ? null : ExecutablePath;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(RowName))]
+    private bool _isAppChild;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ExpandGlyph))]
+    [NotifyPropertyChangedFor(nameof(ExpandLabel))]
+    private bool _isExpanded;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ProcessIdLabel))]
+    private int _memberCount;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ProcessIdLabel))]
+    private int _matchingMemberCount;
+
+    public string ExpandGlyph => IsExpanded ? "▾" : "▸";
+    public string ExpandLabel => $"{(IsExpanded ? "Collapse" : "Expand")} {DisplayName} processes";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(DisplayName))]
@@ -735,6 +935,7 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(DisplayName))]
+    [NotifyPropertyChangedFor(nameof(ExpandLabel))]
     [NotifyPropertyChangedFor(nameof(IsSystemProcess))]
     [NotifyPropertyChangedFor(nameof(ProcessTypeLabel))]
     private WindowsProgramInfo? _windowsProgram;
@@ -746,6 +947,7 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
     [NotifyPropertyChangedFor(nameof(DisplayName))]
     [NotifyPropertyChangedFor(nameof(IsSystemProcess))]
     [NotifyPropertyChangedFor(nameof(ProcessTypeLabel))]
+    [NotifyPropertyChangedFor(nameof(RowName))]
     private string _processName = string.Empty;
 
     [ObservableProperty]
@@ -779,6 +981,7 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(MemoryDisplay))]
+    [NotifyPropertyChangedFor(nameof(WorkingSetTooltip))]
     private long _workingSetBytes;
 
     [ObservableProperty]
@@ -806,7 +1009,68 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
     [NotifyPropertyChangedFor(nameof(SessionDownloadDisplay))]
     [NotifyPropertyChangedFor(nameof(SessionUploadDisplay))]
     [NotifyPropertyChangedFor(nameof(NetworkTelemetryLabel))]
+    [NotifyPropertyChangedFor(nameof(TrafficCoverageLabel))]
+    [NotifyPropertyChangedFor(nameof(ShowsPartialTraffic))]
     private bool _hasNetworkStats;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DownloadDisplay))]
+    [NotifyPropertyChangedFor(nameof(UploadDisplay))]
+    [NotifyPropertyChangedFor(nameof(NetworkTelemetryLabel))]
+    private bool _hasNetworkRates;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DownloadDisplay))]
+    [NotifyPropertyChangedFor(nameof(UploadDisplay))]
+    [NotifyPropertyChangedFor(nameof(SessionTotalDisplay))]
+    [NotifyPropertyChangedFor(nameof(SessionDownloadDisplay))]
+    [NotifyPropertyChangedFor(nameof(SessionUploadDisplay))]
+    [NotifyPropertyChangedFor(nameof(NetworkTelemetryLabel))]
+    private TrafficMeasurement _networkMeasurement;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NetworkTelemetryLabel))]
+    [NotifyPropertyChangedFor(nameof(TrafficCoverageLabel))]
+    [NotifyPropertyChangedFor(nameof(ShowsPartialTraffic))]
+    private bool _hasPartialNetworkStats;
+
+    public bool ShowsPartialTraffic => IsAppGroup && HasNetworkStats && HasPartialNetworkStats;
+    public string TrafficCoverageLabel => ShowsPartialTraffic ? "Partial traffic" : string.Empty;
+
+    private ProcessUsageDisplayItem(string executablePath)
+    {
+        IsAppGroup = true;
+        ExecutablePath = executablePath;
+    }
+
+    internal static ProcessUsageDisplayItem CreateGroup(string executablePath) => new(executablePath);
+
+    internal void UpdateGroup(IReadOnlyList<ProcessUsageDisplayItem> members, int matchingMemberCount)
+    {
+        var first = members.MinBy(item => item.ProcessId)!;
+        MemberCount = members.Count;
+        MatchingMemberCount = matchingMemberCount;
+        ProcessName = first.ProcessName;
+        WindowsProgram = first.WindowsProgram;
+        PrivateBytes = members.Sum(item => Math.Max(0, item.PrivateBytes));
+        HasCpuSample = members.Any(item => item.HasCpuSample);
+        CpuPercent = members.Where(item => item.HasCpuSample).Sum(item => item.CpuPercent);
+
+        var trafficMembers = members.Where(item => item.HasNetworkStats).ToArray();
+        // Keep measured and estimated values distinct. An aggregate that includes
+        // estimates is itself estimated, and missing processes make it partial.
+        NetworkMeasurement = trafficMembers.Any(item => item.NetworkMeasurement == TrafficMeasurement.Estimated)
+            ? TrafficMeasurement.Estimated
+            : trafficMembers.Length > 0 ? TrafficMeasurement.Measured : TrafficMeasurement.Unavailable;
+        HasNetworkStats = trafficMembers.Length > 0;
+        HasPartialNetworkStats = trafficMembers.Length < members.Count || trafficMembers.Any(item => !item.HasNetworkRates);
+        var rateMembers = trafficMembers.Where(item => item.HasNetworkRates).ToArray();
+        HasNetworkRates = rateMembers.Length > 0;
+        DownloadSpeedBps = rateMembers.Sum(item => item.DownloadSpeedBps);
+        UploadSpeedBps = rateMembers.Sum(item => item.UploadSpeedBps);
+        SessionBytesReceived = trafficMembers.Sum(item => item.SessionBytesReceived);
+        SessionBytesSent = trafficMembers.Sum(item => item.SessionBytesSent);
+    }
 
     public ProcessUsageDisplayItem(ProcessUsageSnapshot snapshot)
     {
@@ -821,43 +1085,45 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
         {
             if (ServiceHost is { } host) return ServiceHostPresentation.Name(host);
             if (WindowsProgram is { } program) return program.DisplayName;
-            if (!string.IsNullOrWhiteSpace(ExecutablePath))
-            {
-                var fileName = Path.GetFileNameWithoutExtension(ExecutablePath);
-                if (!string.IsNullOrWhiteSpace(fileName))
-                {
-                    return fileName;
-                }
-            }
-
-            return string.IsNullOrWhiteSpace(ProcessName) ? "Unknown process" : ProcessName;
+            var name = AppIdentity.ResolveDisplayName(ExecutablePath, ProcessName);
+            return string.IsNullOrWhiteSpace(name) ? "Unknown process" : name;
         }
     }
 
-    public string ProcessIdLabel => $"PID {ProcessId}";
+    public string ProcessIdLabel => IsAppGroup
+        ? MatchingMemberCount < MemberCount ? $"{MatchingMemberCount} of {MemberCount} processes match"
+            : MemberCount == 1 ? "1 process" : $"{MemberCount} processes"
+        : $"PID {ProcessId}";
+    public string RowName => IsAppChild && !string.IsNullOrWhiteSpace(ProcessName) ? ProcessName : DisplayName;
     public string CpuDisplay => HasCpuSample ? $"{CpuPercent:F1}%" : "—";
-    public string MemoryDisplay => ByteFormatter.FormatBytes(Math.Max(0, WorkingSetBytes));
+    public string MemoryDisplay => IsAppGroup ? "—" : ByteFormatter.FormatBytes(Math.Max(0, WorkingSetBytes));
+    public string WorkingSetTooltip => IsAppGroup ? $"Working sets can share pages. Use {PrivateMemoryLabel} for the app total." : MemoryDisplay;
+    public string PidDisplay => IsAppGroup ? "—" : ProcessId.ToString();
     public string PrivateDisplay => ByteFormatter.FormatBytes(Math.Max(0, PrivateBytes));
     public string PrivateMemoryDisplay => ByteFormatter.FormatBytes(Math.Max(0, PrivateBytes));
-    public string DownloadDisplay => HasNetworkStats ? ByteFormatter.FormatSpeed(DownloadSpeedBps) : "—";
-    public string UploadDisplay => HasNetworkStats ? ByteFormatter.FormatSpeed(UploadSpeedBps) : "—";
-    public string SessionDownloadDisplay => HasNetworkStats ? ByteFormatter.FormatBytes(Math.Max(0, SessionBytesReceived)) : "—";
-    public string SessionUploadDisplay => HasNetworkStats ? ByteFormatter.FormatBytes(Math.Max(0, SessionBytesSent)) : "—";
+    public string DownloadDisplay => HasNetworkRates ? TrafficPrefix + ByteFormatter.FormatSpeed(DownloadSpeedBps) : "—";
+    public string UploadDisplay => HasNetworkRates ? TrafficPrefix + ByteFormatter.FormatSpeed(UploadSpeedBps) : "—";
+    public string SessionDownloadDisplay => HasNetworkStats ? TrafficPrefix + ByteFormatter.FormatBytes(Math.Max(0, SessionBytesReceived)) : "—";
+    public string SessionUploadDisplay => HasNetworkStats ? TrafficPrefix + ByteFormatter.FormatBytes(Math.Max(0, SessionBytesSent)) : "—";
     public long? SessionTotalBytes => HasNetworkStats
         ? Math.Max(0, SessionBytesReceived) + Math.Max(0, SessionBytesSent)
         : null;
-    public string SessionTotalDisplay => SessionTotalBytes is { } bytes ? ByteFormatter.FormatBytes(bytes) : "—";
+    public string SessionTotalDisplay => SessionTotalBytes is { } bytes ? TrafficPrefix + ByteFormatter.FormatBytes(bytes) : "—";
     public bool IsSystemProcess => ServiceHost is not null || (WindowsProgram?.IsSystemProcess ?? (string.IsNullOrWhiteSpace(ExecutablePath)
                                    || string.Equals(ProcessName, "System", StringComparison.OrdinalIgnoreCase)
                                    || string.Equals(ProcessName, "Idle", StringComparison.OrdinalIgnoreCase)));
-    public string ProcessTypeLabel => ServiceHost is { } host ? host.IsSharedHost ? "Service host" : "Windows service"
+    public string ProcessTypeLabel => IsAppGroup ? "Application" : ServiceHost is { } host ? host.IsSharedHost ? "Service host" : "Windows service"
         : WindowsProgram is { } program ? program.IsSystemProcess switch { true => "Windows component", false => "Windows app", _ => "Windows program" }
         : IsSystemProcess ? "System process" : "User process";
     public string ExecutablePathDisplay => string.IsNullOrWhiteSpace(ExecutablePath)
         ? "Executable path unavailable"
         : ExecutablePath;
+    private string TrafficPrefix => NetworkMeasurement == TrafficMeasurement.Estimated ? "≈ " : string.Empty;
+
     public string NetworkTelemetryLabel => HasNetworkStats
-        ? "Per-process attribution"
+        ? (NetworkMeasurement == TrafficMeasurement.Estimated ? "Estimated traffic" : "Measured traffic")
+            + (HasPartialNetworkStats ? " · partial coverage" : "")
+            + (HasNetworkRates ? "" : " · rates unavailable")
         : "Network attribution unavailable";
 
     public void Update(ProcessUsageSnapshot snapshot)
@@ -875,6 +1141,8 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
         SessionBytesReceived = snapshot.SessionBytesReceived;
         SessionBytesSent = snapshot.SessionBytesSent;
         HasNetworkStats = snapshot.HasNetworkStats;
+        HasNetworkRates = snapshot.HasNetworkStats && snapshot.HasNetworkRates;
+        NetworkMeasurement = snapshot.HasNetworkStats ? snapshot.NetworkMeasurement : TrafficMeasurement.Unavailable;
     }
 
     public bool Matches(string term)

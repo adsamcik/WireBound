@@ -145,6 +145,8 @@ public class ProcessUsageServiceTests
                 new()
                 {
                     ProcessId = 31,
+                    Measurement = TrafficMeasurement.Measured,
+                    HasRateSample = true,
                     DownloadSpeedBps = 1_500,
                     UploadSpeedBps = 250,
                     SessionBytesReceived = 50_000,
@@ -167,6 +169,28 @@ public class ProcessUsageServiceTests
         snapshot.SessionBytesSent.Should().Be(5_000);
         _ = networkService.DidNotReceive().StartAsync();
         _ = networkService.DidNotReceive().StopAsync();
+    }
+
+    [Test]
+    public async Task CaptureAsync_DoesNotAttributeTrafficToADifferentExecutableWithTheSamePid()
+    {
+        var networkService = Substitute.For<IProcessNetworkService>();
+        networkService.IsRunning.Returns(true);
+        networkService.GetCurrentStats().Returns(new[]
+        {
+            new ProcessNetworkStats
+            {
+                ProcessId = 31, ExecutablePath = "/old/browser",
+                Measurement = TrafficMeasurement.Measured, SessionBytesReceived = 50_000
+            }
+        });
+        var (service, provider, _) = CreateService(networkService);
+        IReadOnlyList<ProcessResourceData> resources = [CreateProcess(31, "browser", "/new/browser", 10, 20, 0)];
+        provider.GetProcessResourceDataAsync(Arg.Any<CancellationToken>()).Returns(Task.FromResult(resources));
+
+        var snapshot = (await service.CaptureAsync()).Single();
+        snapshot.HasNetworkStats.Should().BeFalse();
+        snapshot.SessionBytesReceived.Should().Be(0);
     }
 
     [Test]

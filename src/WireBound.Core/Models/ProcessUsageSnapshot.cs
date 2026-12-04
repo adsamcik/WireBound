@@ -84,4 +84,8 @@ public sealed class ProcessUsageSnapshot
     /// per-process network monitor.
     /// </summary>
     public bool HasNetworkStats { get; init; }
+
+    public TrafficMeasurement NetworkMeasurement { get; init; } = TrafficMeasurement.Measured;
+
+    public bool HasNetworkRates { get; init; } = true;
 }

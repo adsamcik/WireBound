@@ -5,6 +5,9 @@ namespace WireBound.Platform.Abstract.Models;
 /// </summary>
 public class ProcessNetworkStats
 {
+    public TrafficMeasurement Measurement { get; set; }
+
+    public bool HasRateSample { get; set; }
     /// <summary>
     /// Process ID
     /// </summary>

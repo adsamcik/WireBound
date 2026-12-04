@@ -7,6 +7,7 @@ using WireBound.Core.Models;
 using WireBound.Core.Services;
 using WireBound.Avalonia.Services;
 using WireBound.Tests.Fixtures;
+using WireBound.Platform.Abstract.Models;
 
 namespace WireBound.Tests.ViewModels;
 
@@ -339,7 +340,7 @@ public class AppsViewModelTests : IAsyncDisposable
         chrome.SessionTotalDisplay.Should().Be(ByteFormatter.FormatBytes(12 * Mebibyte));
         chrome.ProcessTypeLabel.Should().Be("User process");
         chrome.ExecutablePathDisplay.Should().Be("/opt/chrome/chrome");
-        chrome.NetworkTelemetryLabel.Should().Be("Per-process attribution");
+        chrome.NetworkTelemetryLabel.Should().Be("Measured traffic");
         chrome.HasCpuSample.Should().BeTrue();
         chrome.HasNetworkStats.Should().BeTrue();
 
@@ -466,7 +467,7 @@ public class AppsViewModelTests : IAsyncDisposable
         viewModel.ToggleSortCommand.Execute(ProcessUsageSortColumn.Pid);
         viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(4, 7, 15);
 
-        await viewModel.ToggleProcessColumnCommand.ExecuteAsync(viewModel.PrivateMemoryColumn);
+        viewModel.PrivateMemoryColumn.IsVisible.Should().BeTrue();
         viewModel.ToggleSortCommand.Execute(ProcessUsageSortColumn.PrivateMemory);
         viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(4, 15, 7);
     }
@@ -640,6 +641,7 @@ public class AppsViewModelTests : IAsyncDisposable
             CreateSnapshot(202, "bravo", executablePath: "/work/bravo", cpuPercent: 40, hasCpuSample: true));
         await viewModel.RefreshCommand.ExecuteAsync(null);
         var snapshotTime = viewModel.LastUpdated;
+        var displayedGroups = viewModel.ProcessRows.Where(row => row.IsAppGroup).ToArray();
         viewModel.CloseProcessDetailsCommand.Execute(null);
         viewModel.ToggleUpdatesPausedCommand.Execute(null);
         viewModel.SelectedProcess = alpha;
@@ -654,12 +656,15 @@ public class AppsViewModelTests : IAsyncDisposable
         viewModel.CanRefresh.Should().BeFalse();
         viewModel.SelectedProcess.Should().BeSameAs(alpha);
         alpha.CpuPercent.Should().Be(1);
+        viewModel.ProcessRows.Where(row => row.IsAppGroup).Should().Equal(displayedGroups);
+        viewModel.ProcessRows.Single(row => row.IsAppGroup && row.ExecutablePath == "/work/alpha").CpuPercent.Should().Be(1);
         viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(101, 202);
 
         viewModel.SearchText = "bravo";
         viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(202);
         viewModel.SearchText = "/work";
         viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(101, 202);
+        viewModel.ProcessRows.Where(row => row.IsAppGroup).Should().Equal(displayedGroups);
         viewModel.SelectedProcess = alpha;
 
         viewModel.ToggleUpdatesPausedCommand.Execute(null);
@@ -669,6 +674,7 @@ public class AppsViewModelTests : IAsyncDisposable
         viewModel.ProcessItems.Should().ContainSingle().Which.Should().BeSameAs(alpha);
         viewModel.SelectedProcess.Should().BeSameAs(alpha);
         alpha.CpuPercent.Should().Be(7);
+        viewModel.ProcessRows.Single(row => row.IsAppGroup).CpuPercent.Should().Be(7);
         viewModel.ProcessCount.Should().Be(2);
     }
 
@@ -716,6 +722,87 @@ public class AppsViewModelTests : IAsyncDisposable
         viewModel.SelectedProcess.Should().BeNull();
         viewModel.HasSelectedProcess.Should().BeFalse();
         viewModel.ProcessItems.Should().ContainSingle(item => item.ProcessId == 202);
+    }
+
+    [Test]
+    public async Task GroupedProcesses_UseExactPathsAndPreserveAppTotalsDuringPidSearch()
+    {
+        _currentRoute = Routes.Apps;
+        ConfigureCapture(
+            new() { ProcessId = 101, StartMarker = 1, ProcessName = "browser", ExecutablePath = "/opt/browser",
+                WorkingSetBytes = 90_000, PrivateBytes = 4_000, HasCpuSample = true, CpuPercent = 7,
+                HasNetworkStats = true, NetworkMeasurement = TrafficMeasurement.Measured, DownloadSpeedBps = 1024 },
+            new() { ProcessId = 202, StartMarker = 2, ProcessName = "renderer", ExecutablePath = "/opt/browser",
+                WorkingSetBytes = 90_000, PrivateBytes = 8_000, HasCpuSample = true, CpuPercent = 3,
+                HasNetworkStats = true, NetworkMeasurement = TrafficMeasurement.Estimated, DownloadSpeedBps = 1024 },
+            new() { ProcessId = 303, ProcessName = "browser", ExecutablePath = "/opt/browser", PrivateBytes = 4_000 },
+            new() { ProcessId = 404, ProcessName = "browser", ExecutablePath = "/home/browser" },
+            new() { ProcessId = 505, ProcessName = "browser" },
+            new() { ProcessId = 606, ProcessName = "browser" });
+        var viewModel = CreateViewModel();
+        await viewModel.InitializationTask;
+
+        viewModel.ProcessRows.Should().HaveCount(4);
+        viewModel.ProcessRows.Where(row => !row.IsAppGroup).Select(row => row.ProcessId)
+            .Should().BeEquivalentTo(new[] { 505, 606 });
+        viewModel.ProcessRows.Where(row => row.IsAppGroup).Select(row => row.ExecutablePath)
+            .Should().BeEquivalentTo(new[] { "/opt/browser", "/home/browser" });
+        var group = viewModel.ProcessRows.Single(row => row.ExecutablePath == "/opt/browser");
+        group.IsExpanded.Should().BeFalse();
+        group.CpuPercent.Should().Be(10);
+        group.PrivateBytes.Should().Be(16_000);
+        group.MemoryDisplay.Should().Be("—");
+        group.PidDisplay.Should().Be("—");
+        group.DownloadDisplay.Should().StartWith("≈");
+        group.ShowsPartialTraffic.Should().BeTrue();
+
+        viewModel.SearchText = "202";
+        viewModel.ProcessRows.Should().HaveCount(2);
+        viewModel.ProcessRows[0].Should().BeSameAs(group);
+        group.PrivateBytes.Should().Be(16_000);
+        group.ProcessIdLabel.Should().Be("1 of 3 processes match");
+        var child = viewModel.ProcessRows[1];
+        child.ProcessId.Should().Be(202);
+        child.WorkingSetBytes.Should().Be(90_000);
+        viewModel.SelectedProcess = child;
+
+        viewModel.SearchText = string.Empty;
+        await viewModel.RefreshCommand.ExecuteAsync(null);
+        group.IsExpanded.Should().BeTrue();
+        viewModel.SelectedProcess.Should().BeSameAs(child);
+        viewModel.ToggleGroupCommand.Execute(group);
+        group.IsExpanded.Should().BeFalse();
+        viewModel.SelectedProcess.Should().BeSameAs(group);
+    }
+
+    [Test]
+    public async Task AppActions_ScopeTrafficViewsByExecutableIdentity()
+    {
+        _currentRoute = Routes.Apps;
+        ConfigureCapture(
+            new() { ProcessId = 12, ProcessName = "browser", ExecutablePath = "/opt/browser" },
+            new() { ProcessId = 13, ProcessName = "browser" });
+        var context = new AppTrafficContext();
+        var network = Substitute.For<IProcessNetworkService>();
+        using var vm = new AppsViewModel(_dispatcher, _processUsageService, _navigationService,
+            timeProvider: _timeProvider, appTraffic: context, processNetwork: network);
+        await vm.InitializationTask;
+
+        vm.SelectedProcess = vm.ProcessRows.Single(row => !row.IsAppGroup);
+        vm.CanOpenConnections.Should().BeFalse();
+        vm.CanOpenHistory.Should().BeFalse();
+
+        vm.SelectedProcess = vm.ProcessRows.Single(row => row.IsAppGroup);
+        vm.OpenAppConnectionsCommand.Execute(null);
+        context.Connections!.ExecutablePath.Should().Be("/opt/browser");
+        _navigationService.Received().NavigateTo(Routes.Connections);
+
+        if (!OperatingSystem.IsLinux())
+        {
+            vm.OpenAppHistoryCommand.Execute(null);
+            context.History.Should().Be(context.Connections);
+            _navigationService.Received().NavigateTo(Routes.History);
+        }
     }
 
     [Test]

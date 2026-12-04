@@ -83,6 +83,10 @@ public sealed class ProcessUsageService : IProcessUsageService
                     currentByProcessId[resource.ProcessId] = PreviousProcessSample.From(resource);
 
                     networkByProcessId.TryGetValue(resource.ProcessId, out var networkStats);
+                    if (networkStats is not null && !string.IsNullOrWhiteSpace(networkStats.ExecutablePath)
+                        && !string.IsNullOrWhiteSpace(resource.ExecutablePath)
+                        && !AppTrafficFilter.PathComparer.Equals(resource.ExecutablePath, networkStats.ExecutablePath))
+                        networkStats = null;
                     entries.Add(new ProcessUsageSnapshot
                     {
                         ProcessId = resource.ProcessId,
@@ -101,7 +105,9 @@ public sealed class ProcessUsageService : IProcessUsageService
                         UploadSpeedBps = networkStats?.UploadSpeedBps ?? 0,
                         SessionBytesReceived = networkStats?.SessionBytesReceived ?? 0,
                         SessionBytesSent = networkStats?.SessionBytesSent ?? 0,
-                        HasNetworkStats = networkStats is not null
+                        HasNetworkStats = networkStats is { Measurement: not TrafficMeasurement.Unavailable },
+                        NetworkMeasurement = networkStats?.Measurement ?? TrafficMeasurement.Unavailable,
+                        HasNetworkRates = networkStats?.HasRateSample == true
                     });
                 }
 

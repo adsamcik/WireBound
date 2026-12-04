@@ -229,6 +229,15 @@
                     </ToggleButton>
                 </StackPanel>
 
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" IsVisible="{Binding HasAppFilter}">
+                    <TextBlock Text="{Binding AppFilterName, StringFormat='Connections for {0}'}"
+                               VerticalAlignment="Center" TextWrapping="Wrap" Classes="Subtitle" />
+                    <Button Grid.Column="1" Classes="Secondary" Command="{Binding ClearAppFilterCommand}"
+                            AutomationProperties.Name="Clear the app filter in Connections">
+                        <TextBlock Text="Show all apps" />
+                    </Button>
+                </Grid>
+
                 <!-- Search Box -->
                 <Border Classes="Card" Padding="16">
                     <Grid ColumnDefinitions="Auto, *">
@@ -425,7 +434,7 @@
                                         Width="80" Height="80">
                                     <controls:WbIcon IconKey="WbEntityDisconnected" Width="36" Height="36" />
                                 </Border>
-                                <TextBlock Text="No active connections"
+                                <TextBlock Text="No matching connections"
                                            FontSize="18" FontWeight="Bold"
                                            HorizontalAlignment="Center" />
                                 <TextBlock Text="Connections will appear when network activity is detected"

@@ -171,12 +171,17 @@ public sealed class WindowsProcessNetworkProvider : IProcessNetworkProvider
         var listenerPortToPid = ConnectionAttribution.BuildTcpListenerMap(
             connections, c => c.Protocol, c => c.State, c => c.LocalPort, c => c.ProcessId);
 
+        var owners = new Dictionary<int, ProcessCacheEntry>();
         var stats = connections.Select(c =>
         {
             var pid = ConnectionAttribution.ResolveOwnerPid(
                 c.Protocol, c.ProcessId, c.LocalPort, c.RemotePort, listenerPortToPid);
 
-            var processInfo = GetProcessInfo(pid);
+            if (!owners.TryGetValue(pid, out var processInfo))
+            {
+                processInfo = GetProcessInfo(pid, useCache: false);
+                owners.Add(pid, processInfo);
+            }
             return new ConnectionStats
             {
                 LocalAddress = c.LocalAddress?.ToString() ?? "",
@@ -185,6 +190,7 @@ public sealed class WindowsProcessNetworkProvider : IProcessNetworkProvider
                 RemotePort = c.RemotePort,
                 ProcessId = pid,
                 ProcessName = processInfo.Name,
+                ExecutablePath = c.ProcessId > 0 ? processInfo.Path : string.Empty,
                 Protocol = c.Protocol,
                 State = c.State,
                 BytesSent = 0,      // Not available without elevation
@@ -357,9 +363,9 @@ public sealed class WindowsProcessNetworkProvider : IProcessNetworkProvider
         };
     }
 
-    private ProcessCacheEntry GetProcessInfo(int pid)
+    private ProcessCacheEntry GetProcessInfo(int pid, bool useCache = true)
     {
-        if (_processCache.TryGetValue(pid, out var cached))
+        if (useCache && _processCache.TryGetValue(pid, out var cached))
         {
             cached.LastAccessUtc = DateTime.UtcNow;
             return cached;

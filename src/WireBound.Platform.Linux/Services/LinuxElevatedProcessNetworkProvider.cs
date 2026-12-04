@@ -107,6 +107,7 @@ public sealed class LinuxElevatedProcessNetworkProvider : IProcessNetworkProvide
                 {
                     ProcessId = p.ProcessId,
                     ProcessName = p.ProcessName,
+                    Measurement = TrafficMeasurement.Estimated,
                     SessionBytesSent = p.TotalBytesSent,
                     SessionBytesReceived = p.TotalBytesReceived,
                     LoopbackBytesSent = p.LoopbackBytesSent,

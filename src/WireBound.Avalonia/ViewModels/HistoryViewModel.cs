@@ -7,6 +7,7 @@ using LiveChartsCore.SkiaSharpView;
 using LiveChartsCore.SkiaSharpView.Painting;
 using Microsoft.Extensions.Logging;
 using SkiaSharp;
+using WireBound.Avalonia.Services;
 using WireBound.Core;
 using WireBound.Core.Helpers;
 using WireBound.Core.Services;
@@ -33,6 +34,32 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _loadCts;
     private IReadOnlyList<AppOverview> _loadedApps = [];
     private bool _disposed;
+    private readonly AppTrafficContext? _appTraffic;
+
+    public string? AppFilterName => _appTraffic?.History?.DisplayName;
+    public bool HasAppFilter => _appTraffic?.History is not null;
+    public bool ShowMachineOverview => HasOverviewData && !HasAppFilter;
+    public bool ShowAppTraffic => HasData || HasAppFilter;
+
+    [RelayCommand]
+    private void ClearAppFilter() => _appTraffic?.SetHistory(null);
+
+    private void OnAppFilterChanged()
+    {
+        OnPropertyChanged(nameof(AppFilterName));
+        OnPropertyChanged(nameof(HasAppFilter));
+        OnPropertyChanged(nameof(ShowMachineOverview));
+        OnPropertyChanged(nameof(ShowAppTraffic));
+        OnPropertyChanged(nameof(ShowLoadingOverlay));
+        OnPropertyChanged(nameof(ShowEmptyState));
+        OnPropertyChanged(nameof(TopAppsHeading));
+        OnPropertyChanged(nameof(ShowAppTrafficEmpty));
+        RebuildTopApps();
+    }
+
+    private IEnumerable<AppOverview> FilteredApps => _appTraffic?.History is { } filter
+        ? _loadedApps.Where(app => app.AppIdentifier == filter.AppIdentifier && filter.MatchesPath(app.ExecutablePath))
+        : _loadedApps;
 
     // ── Period selection ────────────────────────────────────────────────────
     [ObservableProperty]
@@ -88,6 +115,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     // ── Top apps ────────────────────────────────────────────────────────────
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasTopApps))]
+    [NotifyPropertyChangedFor(nameof(ShowAppTrafficEmpty))]
     private ObservableCollection<HistoryAppEntry> _topApps = [];
 
     /// <summary>
@@ -100,12 +128,13 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     private bool _includeLocalhostTraffic;
 
     public bool HasTopApps => TopApps.Count > 0;
+    public bool ShowAppTrafficEmpty => !HasTopApps && !IsLoading && !HasError;
 
-    public string TopAppsHeading => IncludeLocalhostTraffic
+    public string TopAppsHeading => HasAppFilter ? "App traffic" : IncludeLocalhostTraffic
         ? "Top apps by total traffic"
         : "Top apps by network traffic";
 
-    public string TopAppsEmptyMessage => !IncludeLocalhostTraffic && _loadedApps.Any(app => app.HasLoopbackTraffic)
+    public string TopAppsEmptyMessage => !IncludeLocalhostTraffic && FilteredApps.Any(app => app.HasLoopbackTraffic)
         ? "Only localhost traffic for this period"
         : "No app traffic for this period";
 
@@ -113,18 +142,22 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowLoadingOverlay))]
     [NotifyPropertyChangedFor(nameof(ShowEmptyState))]
+    [NotifyPropertyChangedFor(nameof(ShowAppTrafficEmpty))]
     private bool _isLoading;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowLoadingOverlay))]
     [NotifyPropertyChangedFor(nameof(ShowEmptyState))]
+    [NotifyPropertyChangedFor(nameof(ShowAppTraffic))]
     private bool _hasData;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowMachineOverview))]
     private bool _hasOverviewData;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowEmptyState))]
+    [NotifyPropertyChangedFor(nameof(ShowAppTrafficEmpty))]
     private bool _hasError;
 
     [ObservableProperty]
@@ -134,7 +167,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     public bool ShowLoadingOverlay => IsLoading && !HasData;
 
     /// <summary>Empty placeholder when a completed load produced nothing.</summary>
-    public bool ShowEmptyState => !IsLoading && !HasData && !HasError;
+    public bool ShowEmptyState => !HasAppFilter && !IsLoading && !HasData && !HasError;
 
     public HistoryViewModel(
         IUiDispatcher dispatcher,
@@ -142,7 +175,8 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         ISystemHistoryService systemHistory,
         INetworkUsageRepository networkUsage,
         IAppOverviewService appOverview,
-        ILogger<HistoryViewModel>? logger = null)
+        ILogger<HistoryViewModel>? logger = null,
+        AppTrafficContext? appTraffic = null)
     {
         _dispatcher = dispatcher;
         _navigationService = navigationService;
@@ -150,6 +184,8 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
         _networkUsage = networkUsage;
         _appOverview = appOverview;
         _logger = logger;
+        _appTraffic = appTraffic;
+        if (_appTraffic is not null) _appTraffic.HistoryChanged += OnAppFilterChanged;
 
         CustomEndDate = DateTime.Now;
         CustomStartDate = DateTime.Now.AddDays(-7);
@@ -339,7 +375,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     private void RebuildTopApps()
     {
         var includeLocalhost = IncludeLocalhostTraffic;
-        var topApps = _loadedApps
+        var topApps = FilteredApps
             .Where(app => GetDisplayedTotal(app, includeLocalhost) > 0)
             .OrderByDescending(app => GetDisplayedTotal(app, includeLocalhost))
             .ThenBy(app => string.IsNullOrWhiteSpace(app.AppName) ? app.ProcessName : app.AppName,
@@ -506,6 +542,7 @@ public sealed partial class HistoryViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_appTraffic is not null) _appTraffic.HistoryChanged -= OnAppFilterChanged;
         _loadCts?.Cancel();
     }
 }

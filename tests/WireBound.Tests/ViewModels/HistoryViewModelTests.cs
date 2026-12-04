@@ -1,4 +1,5 @@
 using AwesomeAssertions;
+using WireBound.Avalonia.Services;
 using WireBound.Avalonia.ViewModels;
 using WireBound.Core.Helpers;
 using WireBound.Core.Models;
@@ -45,14 +46,14 @@ public class HistoryViewModelTests : IAsyncDisposable
         });
     }
 
-    private HistoryViewModel CreateViewModel()
+    private HistoryViewModel CreateViewModel(AppTrafficContext? appTraffic = null)
     {
         var vm = new HistoryViewModel(
             _dispatcherMock,
             _navigationServiceMock,
             _systemHistoryMock,
             _networkUsageMock,
-            _appOverviewMock);
+            _appOverviewMock, appTraffic: appTraffic);
         _created.Add(vm);
         return vm;
     }
@@ -118,6 +119,31 @@ public class HistoryViewModelTests : IAsyncDisposable
         vm.TopApps.Should().HaveCount(2);
         // Highest-traffic app sorts first.
         vm.TopApps[0].Name.Should().Be("App Two");
+    }
+
+    [Test]
+    public async Task AppFilter_FindsAnExactAppBelowTheTopTwelve_AndClearsIndependently()
+    {
+        var apps = Enumerable.Range(1, 13).Select(index => CreateApp($"id{index}", "Shared name", index, 0)).ToArray();
+        _appOverviewMock.GetOverviewAsync(Arg.Any<DateOnly>(), Arg.Any<DateOnly>(), Arg.Any<CancellationToken>())
+            .Returns(apps);
+        var context = new AppTrafficContext();
+        var filter = new AppTrafficFilter("id1", "/id1", "Shared name");
+        context.SetConnections(filter);
+        context.SetHistory(filter);
+
+        var vm = CreateViewModel(context);
+        await vm.InitializationTask;
+        vm.TopApps.Should().ContainSingle();
+        vm.TopApps[0].TotalFormatted.Should().Be(ByteFormatter.FormatBytes(1));
+
+        context.SetHistory(filter with { ExecutablePath = "/missing" });
+        vm.TopApps.Should().BeEmpty();
+        vm.ShowAppTrafficEmpty.Should().BeTrue();
+
+        vm.ClearAppFilterCommand.Execute(null);
+        vm.TopApps.Should().HaveCount(12);
+        context.Connections.Should().Be(filter);
     }
 
     [Test]

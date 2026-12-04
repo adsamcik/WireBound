@@ -369,7 +369,7 @@
                 <!-- The list keeps its own finite vertical viewport so row
                      virtualization remains active. -->
                     <Grid Grid.Row="1" MinHeight="0">
-                        <ListBox ItemsSource="{Binding ProcessItems}"
+                        <ListBox ItemsSource="{Binding ProcessRows}"
                                  SelectedItem="{Binding SelectedProcess, Mode=TwoWay}"
                                  SelectionMode="Single"
                                  Background="Transparent"
@@ -396,6 +396,9 @@
                                 <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
                                     <Setter Property="Background" Value="Transparent" />
                                 </Style>
+                                <Style Selector="Border.ProcessRow">
+                                    <Setter Property="Background" Value="Transparent" />
+                                </Style>
                                 <Style Selector="ListBoxItem:selected Border.ProcessRow">
                                     <Setter Property="Background" Value="{StaticResource SelectionBgBrush}" />
                                     <Setter Property="BorderBrush" Value="{StaticResource SelectionBorderBrush}" />
@@ -404,40 +407,59 @@
                             <ListBox.ItemTemplate>
                                 <DataTemplate x:DataType="vm:ProcessUsageDisplayItem">
                                     <Border Classes="ProcessRow"
-                                            Background="Transparent"
                                             BorderBrush="{StaticResource DividerBrush}"
                                             BorderThickness="0,0,0,1"
                                             Padding="12,4,28,4"
                                             MinHeight="52"
                                             ToolTip.Tip="{Binding ExecutablePath}"
-                                            AutomationProperties.Name="{Binding DisplayName}"
-                                            AutomationProperties.HelpText="Select to inspect process details">
+                                            AutomationProperties.Name="{Binding RowName}"
+                                            AutomationProperties.HelpText="Select to inspect details">
                                         <Border.Styles>
                                             <Style Selector="Border:pointerover">
                                                 <Setter Property="Background" Value="{StaticResource FlyoutItemHoverBrush}" />
                                             </Style>
                                         </Border.Styles>
                                         <Grid ColumnDefinitions="*,Auto">
-                                            <Grid ColumnDefinitions="Auto, *, Auto" ColumnSpacing="9">
-                                                <Border Width="30"
+                                            <Grid ColumnDefinitions="30, Auto, *, Auto" ColumnSpacing="8">
+                                                <Button Classes="Ghost"
+                                                        IsVisible="{Binding IsAppGroup}"
+                                                        Command="{Binding $parent[UserControl].((vm:AppsViewModel)DataContext).ToggleGroupCommand}"
+                                                        CommandParameter="{Binding}"
+                                                        Width="30" Height="36" Padding="0"
+                                                        HorizontalContentAlignment="Center"
+                                                        VerticalAlignment="Center"
+                                                        ToolTip.Tip="{Binding ExpandLabel}"
+                                                        AutomationProperties.Name="{Binding ExpandLabel}">
+                                                    <TextBlock Text="{Binding ExpandGlyph}" FontSize="16" />
+                                                </Button>
+                                                <Border Grid.Column="1"
+                                                        Classes.appChild="{Binding IsAppChild}"
+                                                        Width="30"
                                                         Height="30"
                                                         CornerRadius="7"
                                                         Background="{StaticResource AccentBgTintBrush}">
+                                                    <Border.Styles>
+                                                        <Style Selector="Border.appChild">
+                                                            <Setter Property="Margin" Value="16,0,0,0" />
+                                                        </Style>
+                                                    </Border.Styles>
                                                     <controls:WbIcon IconKey="WbEntityApp" Width="15" Height="15" />
                                                 </Border>
-                                                <StackPanel Grid.Column="1"
+                                                <StackPanel Grid.Column="2"
                                                             VerticalAlignment="Center"
                                                             Spacing="0">
-                                                    <TextBlock Text="{Binding DisplayName}"
+                                                    <TextBlock Text="{Binding RowName}"
                                                                FontSize="13"
                                                                FontWeight="SemiBold"
                                                                TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{Binding ProcessName}"
-                                                               Classes="Caption"
-                                                               FontSize="10"
-                                                               TextTrimming="CharacterEllipsis" />
+                                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                                        <TextBlock Text="{Binding ProcessIdLabel}" Classes="Caption" FontSize="10" />
+                                                        <TextBlock Text="·" IsVisible="{Binding ShowsPartialTraffic}" Classes="Caption" FontSize="10" />
+                                                        <TextBlock Text="{Binding TrafficCoverageLabel}" IsVisible="{Binding ShowsPartialTraffic}"
+                                                                   Classes="Caption" FontSize="10" />
+                                                    </StackPanel>
                                                 </StackPanel>
-                                                <Border Grid.Column="2"
+                                                <Border Grid.Column="3"
                                                         Background="{StaticResource BorderSubtleBrush}"
                                                         CornerRadius="999"
                                                         Padding="6,2"
@@ -473,40 +495,40 @@
                                                         Padding="10,0">
                                                     <TextBlock Text="{Binding MemoryDisplay}"
                                                                Foreground="{StaticResource MemoryBrush}"
-                                                               ToolTip.Tip="{Binding MemoryDisplay}" />
-                                                </Border>
-                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).DownloadColumn.IsVisible}"
-                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).DownloadColumn.Width}"
-                                                        Padding="10,0">
-                                                    <TextBlock Text="{Binding DownloadDisplay}"
-                                                               Foreground="{StaticResource DownloadBrush}"
-                                                               ToolTip.Tip="A dash means per-process network telemetry is unavailable" />
-                                                </Border>
-                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).UploadColumn.IsVisible}"
-                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).UploadColumn.Width}"
-                                                        Padding="10,0">
-                                                    <TextBlock Text="{Binding UploadDisplay}"
-                                                               Foreground="{StaticResource UploadBrush}"
-                                                               ToolTip.Tip="A dash means per-process network telemetry is unavailable" />
-                                                </Border>
-                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).SessionColumn.IsVisible}"
-                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).SessionColumn.Width}"
-                                                        Padding="10,0">
-                                                    <TextBlock Text="{Binding SessionTotalDisplay}"
-                                                               ToolTip.Tip="Total traffic sent and received this session. A dash means network telemetry is unavailable" />
+                                                               ToolTip.Tip="{Binding WorkingSetTooltip}" />
                                                 </Border>
                                                 <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).PrivateMemoryColumn.IsVisible}"
                                                         Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).PrivateMemoryColumn.Width}"
                                                         Padding="10,0">
                                                     <TextBlock Text="{Binding PrivateMemoryDisplay}"
                                                                Foreground="{StaticResource MemoryBrush}"
-                                                               ToolTip.Tip="Private memory reported by the operating system" />
+                                                               ToolTip.Tip="{Binding PrivateMemoryMetric}" />
+                                                </Border>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).DownloadColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).DownloadColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding DownloadDisplay}"
+                                                               Foreground="{StaticResource DownloadBrush}"
+                                                               ToolTip.Tip="{Binding NetworkTelemetryLabel}" />
+                                                </Border>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).UploadColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).UploadColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding UploadDisplay}"
+                                                               Foreground="{StaticResource UploadBrush}"
+                                                               ToolTip.Tip="{Binding NetworkTelemetryLabel}" />
+                                                </Border>
+                                                <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).SessionColumn.IsVisible}"
+                                                        Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).SessionColumn.Width}"
+                                                        Padding="10,0">
+                                                    <TextBlock Text="{Binding SessionTotalDisplay}"
+                                                               ToolTip.Tip="{Binding NetworkTelemetryLabel}" />
                                                 </Border>
                                                 <Border IsVisible="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).PidColumn.IsVisible}"
                                                         Width="{Binding $parent[ListBox].((vm:AppsViewModel)DataContext).PidColumn.Width}"
                                                         Padding="10,0">
-                                                    <TextBlock Text="{Binding ProcessId}"
-                                                               ToolTip.Tip="{Binding ProcessId}" />
+                                                    <TextBlock Text="{Binding PidDisplay}"
+                                                               ToolTip.Tip="{Binding PidDisplay}" />
                                                 </Border>
                                             </StackPanel>
                                         </Grid>
@@ -567,7 +589,7 @@
                                 <controls:WbIcon IconKey="WbEntityApp" Width="19" Height="19" />
                             </Border>
                             <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                <TextBlock Text="{Binding SelectedProcess.DisplayName}"
+                                <TextBlock Text="{Binding SelectedProcess.RowName}"
                                            FontSize="17"
                                            FontWeight="SemiBold"
                                            TextTrimming="CharacterEllipsis" />
@@ -597,6 +619,18 @@
                                       VerticalScrollBarVisibility="Auto"
                                       HorizontalScrollBarVisibility="Disabled">
                             <StackPanel Spacing="16">
+                                <WrapPanel Orientation="Horizontal">
+                                    <Button Classes="Secondary" IsVisible="{Binding CanOpenConnections}"
+                                            Command="{Binding OpenAppConnectionsCommand}" Margin="0,0,8,4"
+                                            AutomationProperties.Name="Open connections for this app">
+                                        <TextBlock Text="Connections" />
+                                    </Button>
+                                    <Button Classes="Secondary" IsVisible="{Binding CanOpenHistory}"
+                                            Command="{Binding OpenAppHistoryCommand}" Margin="0,0,0,4"
+                                            AutomationProperties.Name="Open traffic history for this app">
+                                        <TextBlock Text="History" />
+                                    </Button>
+                                </WrapPanel>
                                 <StackPanel Spacing="6">
                                     <TextBlock Text="EXECUTABLE" Classes="MetricLabel" FontSize="10" />
                                     <Border Background="{StaticResource SurfaceVariantBrush}"
@@ -628,7 +662,8 @@
                                                            Foreground="{StaticResource CpuBrush}" />
                                             </StackPanel>
                                         </Border>
-                                        <Border Grid.Column="1" Background="{StaticResource MemoryBgTintBrush}" CornerRadius="12" Padding="11,9">
+                                        <Border Grid.Column="1" IsVisible="{Binding !SelectedProcess.IsAppGroup}"
+                                                Background="{StaticResource MemoryBgTintBrush}" CornerRadius="12" Padding="11,9">
                                             <StackPanel Spacing="2">
                                                 <TextBlock Text="WORKING SET" Classes="Caption" />
                                                 <TextBlock Text="{Binding SelectedProcess.MemoryDisplay}"
@@ -640,7 +675,7 @@
                                         </Border>
                                         <Border Grid.Row="1" Grid.ColumnSpan="2" Background="{StaticResource SurfaceVariantBrush}" CornerRadius="12" Padding="11,9">
                                             <Grid ColumnDefinitions="*,Auto">
-                                                <TextBlock Text="Private memory" Classes="Caption" />
+                                                <TextBlock Text="{Binding SelectedProcess.PrivateMemoryMetric}" Classes="Caption" />
                                                 <TextBlock Grid.Column="1"
                                                            Text="{Binding SelectedProcess.PrivateMemoryDisplay}"
                                                            FontWeight="SemiBold" />
@@ -689,6 +724,10 @@
 
                                 <TextBlock Text="{Binding SelectedProcess.LikelyWorkloadLabel}"
                                            IsVisible="{Binding SelectedProcess.HasLikelyWorkload}"
+                                           Classes="Caption"
+                                           TextWrapping="Wrap" />
+                                <TextBlock Text="Session traffic covers the processes represented in this row."
+                                           IsVisible="{Binding SelectedProcess.IsAppGroup}"
                                            Classes="Caption"
                                            TextWrapping="Wrap" />
                             </StackPanel>

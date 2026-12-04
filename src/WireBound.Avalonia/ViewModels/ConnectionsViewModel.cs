@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.Logging;
 using System.Collections.ObjectModel;
 using WireBound.Avalonia.Helpers;
+using WireBound.Avalonia.Services;
 using WireBound.Core;
 using WireBound.Core.Helpers;
 using WireBound.Core.Services;
@@ -91,6 +92,8 @@ public partial class ConnectionDisplayItem : ObservableObject
     [ObservableProperty]
     private bool _hasByteCounters;
 
+    public string ExecutablePath { get; private set; } = string.Empty;
+
     public long ReceiveSpeedBps { get; private set; }
     public long SendSpeedBps { get; private set; }
     public long BytesSentValue { get; private set; }
@@ -107,6 +110,7 @@ public partial class ConnectionDisplayItem : ObservableObject
             IsLoopback = IsLoopbackAddress(stats.RemoteAddress),
             DisplayName = FormatRemoteTitle(stats),
             ProcessName = stats.ProcessName,
+            ExecutablePath = stats.ExecutablePath,
             ProcessId = stats.ProcessId,
             State = stats.State.ToString(),
             BytesSent = ByteFormatter.FormatBytes(stats.BytesSent),
@@ -137,6 +141,7 @@ public partial class ConnectionDisplayItem : ObservableObject
 
     public void UpdateFrom(ConnectionStats stats)
     {
+        ExecutablePath = stats.ExecutablePath;
         var newState = stats.State.ToString();
         if (State != newState)
             State = newState;
@@ -269,6 +274,23 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private string _searchText = "";
 
+    private readonly AppTrafficContext? _appTraffic;
+    private IReadOnlyList<ConnectionStats> _latestStats = [];
+
+    public string? AppFilterName => _appTraffic?.Connections?.DisplayName;
+    public bool HasAppFilter => _appTraffic?.Connections is not null;
+
+    [RelayCommand]
+    private void ClearAppFilter() => _appTraffic?.SetConnections(null);
+
+    private void OnAppFilterChanged()
+    {
+        OnPropertyChanged(nameof(AppFilterName));
+        OnPropertyChanged(nameof(HasAppFilter));
+        ReapplyFilter();
+        UpdateSummary(_latestStats);
+    }
+
     [ObservableProperty]
     private int _connectionCount;
 
@@ -331,7 +353,8 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         INavigationService navigationService,
         IClipboardService clipboardService,
         ILogger<ConnectionsViewModel>? logger = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        AppTrafficContext? appTraffic = null)
     {
         _dispatcher = dispatcher;
         _processNetworkService = processNetworkService;
@@ -341,6 +364,8 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         _clipboardService = clipboardService;
         _logger = logger;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _appTraffic = appTraffic;
+        if (_appTraffic is not null) _appTraffic.ConnectionsChanged += OnAppFilterChanged;
         _isViewActive = navigationService.CurrentView == Routes.Connections;
 
         IsPlatformSupported = _processNetworkService?.IsPlatformSupported ?? false;
@@ -577,19 +602,12 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
     private void UpdateConnectionsList(IReadOnlyList<ConnectionStats> stats)
     {
         var currentKeys = new HashSet<string>();
-        long totalSent = 0, totalReceived = 0;
-        long networkSent = 0, networkReceived = 0;
-        long localSent = 0, localReceived = 0;
-        int tcpCount = 0;
-        int udpCount = 0;
+        _latestStats = stats;
 
         foreach (var stat in stats)
         {
             var key = stat.ConnectionKey;
             currentKeys.Add(key);
-
-            if (stat.Protocol == "TCP") tcpCount++;
-            else udpCount++;
 
             // Queue DNS resolution for remote address
             _dnsResolver?.QueueForResolution(stat.RemoteAddress);
@@ -611,20 +629,6 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
                 item.UpdateFrom(stat);
             }
 
-            // Split totals by loopback vs external.
-            totalSent += stat.BytesSent;
-            totalReceived += stat.BytesReceived;
-            if (item.IsLoopback)
-            {
-                localSent += stat.BytesSent;
-                localReceived += stat.BytesReceived;
-            }
-            else
-            {
-                networkSent += stat.BytesSent;
-                networkReceived += stat.BytesReceived;
-            }
-
             UpdateItemVisibility(key);
         }
 
@@ -638,17 +642,45 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
             }
         }
 
-        // Summary cards reflect the full picture (independent of the list filter).
-        ConnectionCount = _connectionMap.Count;
+        UpdateSummary(stats);
+        HasVisibleConnections = Connections.Count > 0;
+    }
+
+    private void UpdateSummary(IReadOnlyList<ConnectionStats> stats)
+    {
+        long networkSent = 0, networkReceived = 0;
+        long localSent = 0, localReceived = 0;
+        int tcpCount = 0, udpCount = 0;
+        var app = _appTraffic?.Connections;
+
+        foreach (var stat in stats)
+        {
+            if (app is not null && !app.MatchesPath(stat.ExecutablePath)) continue;
+            if (stat.Protocol == "TCP") tcpCount++;
+            else udpCount++;
+
+            if (_connectionMap[stat.ConnectionKey].IsLoopback)
+            {
+                localSent += stat.BytesSent;
+                localReceived += stat.BytesReceived;
+            }
+            else
+            {
+                networkSent += stat.BytesSent;
+                networkReceived += stat.BytesReceived;
+            }
+        }
+
+        ConnectionCount = app is null ? _connectionMap.Count
+            : _connectionMap.Values.Count(item => app.MatchesPath(item.ExecutablePath));
         TcpCount = tcpCount;
         UdpCount = udpCount;
-        TotalSent = ByteFormatter.FormatBytes(totalSent);
-        TotalReceived = ByteFormatter.FormatBytes(totalReceived);
+        TotalSent = ByteFormatter.FormatBytes(networkSent + localSent);
+        TotalReceived = ByteFormatter.FormatBytes(networkReceived + localReceived);
         NetworkSent = ByteFormatter.FormatBytes(networkSent);
         NetworkReceived = ByteFormatter.FormatBytes(networkReceived);
         LocalSent = ByteFormatter.FormatBytes(localSent);
         LocalReceived = ByteFormatter.FormatBytes(localReceived);
-        HasVisibleConnections = Connections.Count > 0;
     }
 
     /// <summary>
@@ -656,6 +688,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
     /// </summary>
     private bool IsVisible(ConnectionDisplayItem item)
     {
+        if (_appTraffic?.Connections is { } app && !app.MatchesPath(item.ExecutablePath)) return false;
         if (ScopeFilter == ConnectionScope.Local && !item.IsLoopback) return false;
         if (ScopeFilter == ConnectionScope.Network && item.IsLoopback) return false;
 
@@ -772,6 +805,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         _disposed = true;
 
         _refreshTimer?.Dispose();
+        if (_appTraffic is not null) _appTraffic.ConnectionsChanged -= OnAppFilterChanged;
 
         if (_processNetworkService != null)
         {

@@ -37,6 +37,9 @@ public class ConnectionStats
     /// </summary>
     public string ProcessName { get; set; } = string.Empty;
 
+    /// <summary>Executable path of a directly attributed owner, when available.</summary>
+    public string ExecutablePath { get; set; } = string.Empty;
+
     /// <summary>
     /// Protocol type (TCP or UDP)
     /// </summary>

@@ -34,15 +34,15 @@ public sealed partial class AppsViewModel
     private void InitializeColumns(ProcessColumnPreferences? preferences)
     {
         _columnPreferences = preferences;
-        NameColumn = new(ProcessUsageSortColumn.Name, "Process", 0);
+        NameColumn = new(ProcessUsageSortColumn.Name, "App / process", 0);
         CpuColumn = new(ProcessUsageSortColumn.Cpu, "CPU", 80);
         MemoryColumn = new(ProcessUsageSortColumn.Memory, "Resident RAM", 116);
         DownloadColumn = new(ProcessUsageSortColumn.Download, "Download", 108);
         UploadColumn = new(ProcessUsageSortColumn.Upload, "Upload", 108);
         SessionColumn = new(ProcessUsageSortColumn.Session, "Session traffic", 122);
-        PrivateMemoryColumn = new(ProcessUsageSortColumn.PrivateMemory, "Private memory", 126);
+        PrivateMemoryColumn = new(ProcessUsageSortColumn.PrivateMemory, ProcessUsageDisplayItem.PrivateMemoryLabel, 134);
         PidColumn = new(ProcessUsageSortColumn.Pid, "PID", 76);
-        MetricColumns = [CpuColumn, MemoryColumn, DownloadColumn, UploadColumn, SessionColumn, PrivateMemoryColumn, PidColumn];
+        MetricColumns = [CpuColumn, MemoryColumn, PrivateMemoryColumn, DownloadColumn, UploadColumn, SessionColumn, PidColumn];
 
         ApplyColumns(ProcessColumnPreferences.DefaultColumns);
         ColumnPreferencesTask = LoadColumnPreferencesAsync();

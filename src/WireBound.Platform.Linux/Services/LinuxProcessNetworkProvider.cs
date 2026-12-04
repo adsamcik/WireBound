@@ -184,12 +184,17 @@ public sealed partial class LinuxProcessNetworkProvider : IProcessNetworkProvide
         var listenerPortToPid = ConnectionAttribution.BuildTcpListenerMap(
             allConnections, c => c.Protocol, c => c.State, c => c.LocalPort, c => c.ProcessId);
 
+        var owners = new Dictionary<int, ProcessCacheEntry>();
         foreach (var conn in allConnections)
         {
             var pid = ConnectionAttribution.ResolveOwnerPid(
                 conn.Protocol, conn.ProcessId, conn.LocalPort, conn.RemotePort, listenerPortToPid);
 
-            var processInfo = GetProcessInfo(pid);
+            if (!owners.TryGetValue(pid, out var processInfo))
+            {
+                processInfo = GetProcessInfo(pid, useCache: false);
+                owners.Add(pid, processInfo);
+            }
             stats.Add(new ConnectionStats
             {
                 LocalAddress = conn.LocalAddress?.ToString() ?? "",
@@ -198,6 +203,7 @@ public sealed partial class LinuxProcessNetworkProvider : IProcessNetworkProvide
                 RemotePort = conn.RemotePort,
                 ProcessId = pid,
                 ProcessName = processInfo.Name,
+                ExecutablePath = conn.ProcessId > 0 ? processInfo.Path : string.Empty,
                 Protocol = conn.Protocol,
                 State = conn.State,
                 BytesSent = 0,      // Not available without eBPF
@@ -375,9 +381,9 @@ public sealed partial class LinuxProcessNetworkProvider : IProcessNetworkProvide
         return null;
     }
 
-    private ProcessCacheEntry GetProcessInfo(int pid)
+    private ProcessCacheEntry GetProcessInfo(int pid, bool useCache = true)
     {
-        if (_processCache.TryGetValue(pid, out var cached))
+        if (useCache && _processCache.TryGetValue(pid, out var cached))
         {
             cached.LastAccessUtc = DateTime.UtcNow;
             return cached;

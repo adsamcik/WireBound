@@ -103,7 +103,7 @@
             </Border>
 
             <!-- Summary and charts -->
-            <StackPanel Spacing="24" IsVisible="{Binding HasOverviewData}">
+            <StackPanel Spacing="24" IsVisible="{Binding ShowMachineOverview}">
 
                 <!-- Summary cards -->
                 <Grid ColumnDefinitions="*, *, *, *, *" ColumnSpacing="16">
@@ -212,8 +212,16 @@
             </StackPanel>
 
             <!-- Top apps -->
-            <Border Classes="Card" IsVisible="{Binding HasData}">
+            <Border Classes="Card" IsVisible="{Binding ShowAppTraffic}">
                 <StackPanel Spacing="12">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" IsVisible="{Binding HasAppFilter}">
+                        <TextBlock Text="{Binding AppFilterName}" Classes="SectionHeader"
+                                   TextWrapping="Wrap" VerticalAlignment="Center" />
+                        <Button Grid.Column="1" Classes="Secondary" Command="{Binding ClearAppFilterCommand}"
+                                AutomationProperties.Name="Clear the app filter in History">
+                            <TextBlock Text="Show all apps" />
+                        </Button>
+                    </Grid>
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
                         <TextBlock Text="{Binding TopAppsHeading}"
                                    Classes="SectionHeader"
@@ -230,7 +238,7 @@
                     <TextBlock Text="{Binding TopAppsEmptyMessage}"
                                Classes="Caption"
                                TextWrapping="Wrap"
-                               IsVisible="{Binding !HasTopApps}" />
+                               IsVisible="{Binding ShowAppTrafficEmpty}" />
                     <ItemsControl ItemsSource="{Binding TopApps}">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate x:DataType="vm:HistoryAppEntry">

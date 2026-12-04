@@ -389,6 +389,7 @@ public partial class App : Application
         // Register app-specific services
         services.AddSingleton<INavigationService, NavigationService>();
         services.AddSingleton<ProcessContextService>();
+        services.AddSingleton<AppTrafficContext>();
         services.AddSingleton<ILocalizationService, LocalizationService>();
         services.AddSingleton<IViewFactory, ViewFactory>();
         services.AddSingleton<ITrayIconService, TrayIconService>();

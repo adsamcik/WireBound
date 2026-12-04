@@ -9,7 +9,7 @@ public sealed class ProcessColumnPreferences
     internal static IReadOnlyCollection<ProcessUsageSortColumn> DefaultColumns { get; } =
     [
         ProcessUsageSortColumn.Cpu,
-        ProcessUsageSortColumn.Memory,
+        ProcessUsageSortColumn.PrivateMemory,
         ProcessUsageSortColumn.Download,
         ProcessUsageSortColumn.Upload,
         ProcessUsageSortColumn.Session

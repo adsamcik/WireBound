@@ -1,5 +1,6 @@
 using AwesomeAssertions;
 using Microsoft.Extensions.Time.Testing;
+using WireBound.Avalonia.Services;
 using WireBound.Avalonia.ViewModels;
 using WireBound.Core;
 using WireBound.Core.Services;
@@ -53,7 +54,7 @@ public class ConnectionsViewModelTests : IAsyncDisposable
         _dnsResolverMock.GetCached(Arg.Any<string>()).Returns((string?)null);
     }
 
-    private ConnectionsViewModel CreateViewModel()
+    private ConnectionsViewModel CreateViewModel(AppTrafficContext? appTraffic = null)
     {
         var viewModel = new ConnectionsViewModel(
             _dispatcher,
@@ -62,7 +63,7 @@ public class ConnectionsViewModelTests : IAsyncDisposable
             _elevationServiceMock,
             _navigationServiceMock,
             _clipboardServiceMock,
-            timeProvider: _fakeTimeProvider);
+            timeProvider: _fakeTimeProvider, appTraffic: appTraffic);
         _createdViewModels.Add(viewModel);
         return viewModel;
     }
@@ -93,6 +94,30 @@ public class ConnectionsViewModelTests : IAsyncDisposable
             BytesReceived = bytesReceived,
             HasByteCounters = true
         };
+    }
+
+    [Test]
+    public async Task AppFilter_UsesExactExecutableAndScopesTheSummary()
+    {
+        var match = CreateConnectionStats(localPort: 50001, processName: "browser", bytesReceived: 1024);
+        match.ExecutablePath = "/opt/browser";
+        var sameName = CreateConnectionStats(localPort: 50002, processName: "browser");
+        sameName.ExecutablePath = "/home/browser";
+        var unresolved = CreateConnectionStats(localPort: 50003, processName: "browser");
+        _processNetworkServiceMock.GetConnectionStatsAsync().Returns(new[] { match, sameName, unresolved });
+        var context = new AppTrafficContext();
+        context.SetConnections(new("browser", "/opt/browser", "Browser"));
+
+        var vm = CreateViewModel(context);
+        await vm.InitializationTask;
+        vm.Connections.Should().ContainSingle();
+        vm.ConnectionCount.Should().Be(1);
+        vm.TotalReceived.Should().Be(Core.Helpers.ByteFormatter.FormatBytes(match.BytesReceived));
+
+        vm.ClearAppFilterCommand.Execute(null);
+        vm.HasAppFilter.Should().BeFalse();
+        vm.Connections.Should().HaveCount(3);
+        vm.ConnectionCount.Should().Be(3);
     }
 
     #region Constructor Tests

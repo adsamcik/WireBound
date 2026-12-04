@@ -179,6 +179,7 @@ public sealed class WindowsElevatedProcessNetworkProvider : IProcessNetworkProvi
 
                 long downloadBps = 0;
                 long uploadBps = 0;
+                var hasRateSample = false;
                 if (_previousSamples.TryGetValue(p.ProcessId, out var prev))
                 {
                     var elapsed = (now - prev.SampledAt).TotalSeconds;
@@ -189,6 +190,7 @@ public sealed class WindowsElevatedProcessNetworkProvider : IProcessNetworkProvi
 
                         // Negative delta = PID reuse or process restart — emit
                         // zero for this tick and let the baseline reset below.
+                        hasRateSample = rxDelta >= 0 && txDelta >= 0;
                         if (rxDelta >= 0)
                             downloadBps = (long)(rxDelta / elapsed);
                         if (txDelta >= 0)
@@ -212,6 +214,8 @@ public sealed class WindowsElevatedProcessNetworkProvider : IProcessNetworkProvi
                     ExecutablePath = p.ExecutablePath,
                     AppIdentifier = AppIdentity.ComputeAppIdentifier(p.ExecutablePath),
                     DisplayName = AppIdentity.ResolveDisplayName(p.ExecutablePath, p.ProcessName),
+                    Measurement = TrafficMeasurement.Measured,
+                    HasRateSample = hasRateSample,
                     SessionBytesReceived = p.TotalBytesReceived,
                     SessionBytesSent = p.TotalBytesSent,
                     LoopbackBytesReceived = p.LoopbackBytesReceived,
@@ -310,6 +314,7 @@ public sealed class WindowsElevatedProcessNetworkProvider : IProcessNetworkProvi
                 {
                     ProcessId = p.ProcessId,
                     ProcessName = p.ProcessName,
+                    ExecutablePath = p.ExecutablePath,
                     LocalAddress = c.LocalAddress,
                     LocalPort = c.LocalPort,
                     RemoteAddress = c.RemoteAddress,

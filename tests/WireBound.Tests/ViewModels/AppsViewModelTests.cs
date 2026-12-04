@@ -339,7 +339,7 @@ public class AppsViewModelTests : IAsyncDisposable
         chrome.SessionTotalDisplay.Should().Be(ByteFormatter.FormatBytes(12 * Mebibyte));
         chrome.ProcessTypeLabel.Should().Be("User process");
         chrome.ExecutablePathDisplay.Should().Be("/opt/chrome/chrome");
-        chrome.NetworkTelemetryLabel.Should().Be("Live process attribution");
+        chrome.NetworkTelemetryLabel.Should().Be("Per-process attribution");
         chrome.HasCpuSample.Should().BeTrue();
         chrome.HasNetworkStats.Should().BeTrue();
 
@@ -549,6 +549,76 @@ public class AppsViewModelTests : IAsyncDisposable
         viewModel.CloseProcessDetailsCommand.Execute(null);
         viewModel.SelectedProcess.Should().BeNull();
         viewModel.HasSelectedProcess.Should().BeFalse();
+    }
+
+    [Test]
+    public async Task Pause_HoldsVisibleRowsAndSelectedValuesWhileSamplingContinues_ThenResumesWithFilters()
+    {
+        NavigateTo(Routes.Apps);
+        ConfigureCapture(
+            CreateSnapshot(101, "alpha", executablePath: "/work/alpha", cpuPercent: 20, hasCpuSample: true),
+            CreateSnapshot(202, "bravo", executablePath: "/work/bravo", cpuPercent: 10, hasCpuSample: true));
+        var viewModel = CreateViewModel();
+        await viewModel.InitializationTask;
+        var alpha = viewModel.ProcessItems[0];
+        viewModel.SelectedProcess = alpha;
+        viewModel.SearchText = "/work";
+
+        ConfigureCapture(
+            CreateSnapshot(101, "alpha", executablePath: "/work/alpha", cpuPercent: 1, hasCpuSample: true),
+            CreateSnapshot(202, "bravo", executablePath: "/work/bravo", cpuPercent: 40, hasCpuSample: true));
+        await viewModel.RefreshCommand.ExecuteAsync(null);
+        var snapshotTime = viewModel.LastUpdated;
+        viewModel.CloseProcessDetailsCommand.Execute(null);
+        viewModel.ToggleUpdatesPausedCommand.Execute(null);
+        viewModel.SelectedProcess = alpha;
+
+        ConfigureCapture(
+            CreateSnapshot(101, "alpha", executablePath: "/work/alpha", cpuPercent: 7, hasCpuSample: true),
+            CreateSnapshot(303, "charlie", executablePath: "/other/charlie", cpuPercent: 50, hasCpuSample: true));
+        _timeProvider.Advance(TimeSpan.FromSeconds(2));
+        await _processUsageService.Received(3).CaptureAsync(Arg.Any<CancellationToken>());
+        viewModel.LastUpdated.Should().Be(snapshotTime);
+        viewModel.LastUpdatedLabel.Should().Be($"Paused at {snapshotTime:HH:mm:ss}");
+        viewModel.CanRefresh.Should().BeFalse();
+        viewModel.SelectedProcess.Should().BeSameAs(alpha);
+        alpha.CpuPercent.Should().Be(1);
+        viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(101, 202);
+
+        viewModel.SearchText = "bravo";
+        viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(202);
+        viewModel.SearchText = "/work";
+        viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(101, 202);
+        viewModel.SelectedProcess = alpha;
+
+        viewModel.ToggleUpdatesPausedCommand.Execute(null);
+        viewModel.IsUpdatesPaused.Should().BeFalse();
+        viewModel.LastUpdated.Should().BeAfter(snapshotTime!.Value);
+        viewModel.SearchText.Should().Be("/work");
+        viewModel.ProcessItems.Should().ContainSingle().Which.Should().BeSameAs(alpha);
+        viewModel.SelectedProcess.Should().BeSameAs(alpha);
+        alpha.CpuPercent.Should().Be(7);
+        viewModel.ProcessCount.Should().Be(2);
+    }
+
+    [Test]
+    public async Task LeavingPausedProcessesForOverview_ShowsLatestRowsWithoutRestartingSampling()
+    {
+        NavigateTo(Routes.Apps);
+        ConfigureCapture(CreateSnapshot(101, "old"));
+        var viewModel = CreateViewModel();
+        await viewModel.InitializationTask;
+        viewModel.ToggleUpdatesPausedCommand.Execute(null);
+        ConfigureCapture(CreateSnapshot(202, "current"));
+        _timeProvider.Advance(TimeSpan.FromSeconds(2));
+
+        NavigateTo(Routes.Overview);
+
+        viewModel.ToggleUpdatesPausedCommand.CanExecute(null).Should().BeFalse();
+        viewModel.IsUpdatesPaused.Should().BeFalse();
+        viewModel.ProcessItems.Select(item => item.ProcessId).Should().Equal(202);
+        _processUsageService.Received(1).Reset();
+        await _processUsageService.Received(2).CaptureAsync(Arg.Any<CancellationToken>());
     }
 
     [Test]

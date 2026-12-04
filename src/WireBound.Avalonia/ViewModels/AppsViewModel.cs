@@ -29,7 +29,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     private readonly INetworkMonitorService? _networkMonitor;
     private readonly ProcessContextService? _processContext;
     private readonly IWorkloadHostProvider? _workloadHosts;
+    private readonly TimeProvider _timeProvider;
     private readonly Dictionary<int, ProcessUsageDisplayItem> _itemsByProcessId = [];
+    private List<ProcessUsageDisplayItem>? _pausedOrder;
+    private DisplaySnapshot? _pendingSnapshot;
+    private bool _captureFailedWhilePaused;
 
     private ITimer? _refreshTimer;
     private CancellationTokenSource? _activationCts;
@@ -88,7 +92,15 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     private bool _isPageActive;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRefresh))]
     private bool _isLoading;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PauseResumeLabel), nameof(LastUpdatedLabel), nameof(CanRefresh))]
+    private bool _isUpdatesPaused;
+
+    public string PauseResumeLabel => IsUpdatesPaused ? "Resume" : "Pause";
+    public bool CanRefresh => !IsLoading && !IsUpdatesPaused;
 
     [ObservableProperty]
     private int _processCount;
@@ -127,12 +139,15 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     private bool _hasNetworkData;
 
     [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(ToggleUpdatesPausedCommand))]
     private DateTime? _lastUpdated;
 
     [ObservableProperty]
     private string? _captureError;
 
-    public string LastUpdatedLabel => !string.IsNullOrWhiteSpace(CaptureError)
+    public string LastUpdatedLabel => IsUpdatesPaused && LastUpdated is { } pausedAt
+        ? $"Paused at {pausedAt:HH:mm:ss}"
+        : !string.IsNullOrWhiteSpace(CaptureError)
         ? CaptureError
         : LastUpdated is { } timestamp
         ? $"Updated {timestamp:HH:mm:ss}"
@@ -169,10 +184,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         _networkMonitor = networkMonitor;
         _processContext = processContext;
         _workloadHosts = workloadHosts;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         if (_processContext is not null) _processContext.Changed += OnProcessContextChanged;
 
         IsPageActive = IsProcessSurface(_navigationService.CurrentView);
-        _refreshTimer = (timeProvider ?? TimeProvider.System).CreateTimer(
+        _refreshTimer = _timeProvider.CreateTimer(
             static state => ((AppsViewModel)state!).OnRefreshTimerTick(),
             this,
             Timeout.InfiniteTimeSpan,
@@ -184,6 +200,12 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     private void OnNavigationChanged(string route)
     {
+        if (route != Routes.Apps && IsUpdatesPaused)
+        {
+            ReleaseSnapshot(showLatest: route == Routes.Overview);
+        }
+
+        ToggleUpdatesPausedCommand.NotifyCanExecuteChanged();
         var shouldBeActive = IsProcessSurface(route);
         if (shouldBeActive == IsPageActive)
         {
@@ -269,6 +291,54 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task RefreshAsync() => RequestRefreshAsync();
 
+    private bool CanToggleUpdatesPaused() => _navigationService.CurrentView == Routes.Apps && LastUpdated is not null;
+
+    [RelayCommand(CanExecute = nameof(CanToggleUpdatesPaused))]
+    private void ToggleUpdatesPaused()
+    {
+        if (IsUpdatesPaused)
+        {
+            ReleaseSnapshot(showLatest: true);
+            _ = RequestRefreshAsync();
+            return;
+        }
+
+        _pausedOrder = SortItems(_itemsByProcessId.Values).ToList();
+        // The inspector can shift the live order. Keep the order actually shown,
+        // while allowing filters to reveal other rows from the same snapshot.
+        var visibleItems = ProcessItems.ToHashSet();
+        var visibleIndex = 0;
+        for (var index = 0; index < _pausedOrder.Count; index++)
+        {
+            if (visibleItems.Contains(_pausedOrder[index]))
+            {
+                _pausedOrder[index] = ProcessItems[visibleIndex++];
+            }
+        }
+
+        IsUpdatesPaused = true;
+    }
+
+    private void ReleaseSnapshot(bool showLatest)
+    {
+        var pending = _pendingSnapshot;
+        var captureFailed = _captureFailedWhilePaused;
+        _pausedOrder = null;
+        _pendingSnapshot = null;
+        _captureFailedWhilePaused = false;
+        IsUpdatesPaused = false;
+
+        if (showLatest && pending is not null)
+        {
+            ApplySnapshot(pending);
+        }
+
+        if (showLatest && captureFailed)
+        {
+            ShowCaptureError();
+        }
+    }
+
     private Task RequestRefreshAsync()
     {
         if (_disposed || !IsPageActive)
@@ -318,7 +388,16 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                     return;
                 }
 
-                ApplySnapshot(snapshots);
+                var snapshot = CreateDisplaySnapshot(snapshots);
+                if (IsUpdatesPaused)
+                {
+                    _pendingSnapshot = snapshot;
+                    _captureFailedWhilePaused = false;
+                }
+                else
+                {
+                    ApplySnapshot(snapshot);
+                }
             });
         }
         catch (OperationCanceledException)
@@ -340,8 +419,14 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                         return;
                     }
 
-                    IsLoading = false;
-                    CaptureError = "Couldn’t refresh process usage. Try again.";
+                    if (IsUpdatesPaused)
+                    {
+                        _captureFailedWhilePaused = true;
+                    }
+                    else
+                    {
+                        ShowCaptureError();
+                    }
                 }).ConfigureAwait(false);
             }
         }
@@ -356,8 +441,36 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void ApplySnapshot(IReadOnlyList<ProcessUsageSnapshot> snapshots)
+    private void ShowCaptureError()
     {
+        IsLoading = false;
+        CaptureError = "Couldn’t refresh process usage. Try again.";
+    }
+
+    private DisplaySnapshot CreateDisplaySnapshot(IReadOnlyList<ProcessUsageSnapshot> processes)
+    {
+        var machine = _systemMonitor?.GetCurrentStats();
+        var network = _networkMonitor?.GetCurrentStats();
+        return new DisplaySnapshot(
+            processes,
+            _timeProvider.GetLocalNow().DateTime,
+            machine?.Memory.TotalBytes > 0 ? $"{machine.Cpu.UsagePercent:F1}%" : "—",
+            machine?.Memory.TotalBytes > 0 ? ByteFormatter.FormatBytes(machine.Memory.UsedBytes) : "—",
+            network is null ? "—" : ByteFormatter.FormatSpeed(network.DownloadSpeedBps),
+            network is null ? "—" : ByteFormatter.FormatSpeed(network.UploadSpeedBps));
+    }
+
+    private sealed record DisplaySnapshot(
+        IReadOnlyList<ProcessUsageSnapshot> Processes,
+        DateTime CapturedAt,
+        string TotalCpu,
+        string TotalMemory,
+        string TotalDownloadSpeed,
+        string TotalUploadSpeed);
+
+    private void ApplySnapshot(DisplaySnapshot displaySnapshot)
+    {
+        var snapshots = displaySnapshot.Processes;
         var activeProcessIds = new HashSet<int>();
         foreach (var snapshot in snapshots)
         {
@@ -388,15 +501,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
         ProcessCount = snapshots.Count;
         HasNetworkData = snapshots.Any(snapshot => snapshot.HasNetworkStats);
-        var machine = _systemMonitor?.GetCurrentStats();
-        TotalCpu = machine?.Memory.TotalBytes > 0
-            ? $"{machine.Cpu.UsagePercent:F1}%" : "—";
-        TotalMemory = machine?.Memory.TotalBytes > 0
-            ? ByteFormatter.FormatBytes(machine.Memory.UsedBytes) : "—";
-        var network = _networkMonitor?.GetCurrentStats();
-        TotalDownloadSpeed = network is null ? "—" : ByteFormatter.FormatSpeed(network.DownloadSpeedBps);
-        TotalUploadSpeed = network is null ? "—" : ByteFormatter.FormatSpeed(network.UploadSpeedBps);
-        LastUpdated = DateTime.Now;
+        TotalCpu = displaySnapshot.TotalCpu;
+        TotalMemory = displaySnapshot.TotalMemory;
+        TotalDownloadSpeed = displaySnapshot.TotalDownloadSpeed;
+        TotalUploadSpeed = displaySnapshot.TotalUploadSpeed;
+        LastUpdated = displaySnapshot.CapturedAt;
         CaptureError = null;
         IsLoading = false;
 
@@ -476,7 +585,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             return;
         }
 
-        IEnumerable<ProcessUsageDisplayItem> visible = _itemsByProcessId.Values;
+        IEnumerable<ProcessUsageDisplayItem> visible = _pausedOrder is { } pausedOrder
+            ? pausedOrder
+            : _itemsByProcessId.Values;
         if (_processContext?.Current is { } context)
         {
             visible = visible.Where(item =>
@@ -494,7 +605,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             visible = visible.Where(item => item.Matches(term));
         }
 
-        var sorted = SortItems(visible).ToList();
+        var sorted = (_pausedOrder is null ? SortItems(visible) : visible).ToList();
 
         // Live values may change sort order every two seconds. Keep the process
         // currently being inspected at its visual position until the user closes
@@ -588,6 +699,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     private void NotifySortGlyphsChanged()
     {
+        if (_pausedOrder is not null)
+        {
+            _pausedOrder = SortItems(_pausedOrder).ToList();
+        }
+
         OnPropertyChanged(nameof(NameSortGlyph));
         OnPropertyChanged(nameof(CpuSortGlyph));
         OnPropertyChanged(nameof(MemorySortGlyph));
@@ -757,7 +873,7 @@ public sealed partial class ProcessUsageDisplayItem : ObservableObject
         ? "Executable path unavailable"
         : ExecutablePath;
     public string NetworkTelemetryLabel => HasNetworkStats
-        ? "Live process attribution"
+        ? "Per-process attribution"
         : "Network attribution unavailable";
 
     public void Update(ProcessUsageSnapshot snapshot)

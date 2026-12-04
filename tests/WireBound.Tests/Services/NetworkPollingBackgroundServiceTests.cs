@@ -7,8 +7,7 @@ using WireBound.Platform.Abstract.Models;
 namespace WireBound.Tests.Services;
 
 /// <summary>
-/// Unit tests for NetworkPollingBackgroundService — tests the interval configuration logic.
-/// The actual ExecuteAsync is not tested here as it requires full service orchestration.
+/// Tests interval changes, polling and persistence through the background service.
 /// </summary>
 public class NetworkPollingBackgroundServiceTests : IAsyncDisposable
 {
@@ -140,13 +139,35 @@ public class NetworkPollingBackgroundServiceTests : IAsyncDisposable
         var startTask = _service.StartAsync(cts.Token);
 
         // Wait for service to enter polling loop (deterministic)
-        if (_service.PollingStartedTask is not null)
-            await _service.PollingStartedTask;
+        await _service.PollingStartedTask.WaitAsync(TimeSpan.FromSeconds(5));
 
         await _service.StopAsync(CancellationToken.None);
 
         // Ensure start task completes
         await startTask;
+    }
+
+    [Test]
+    public async Task ChangingIntervalWhileWaiting_KeepsMonitoringAndHistoryRunning(CancellationToken cancellationToken)
+    {
+        _persistence.GetSettingsAsync().Returns(new AppSettings { PollingIntervalMs = 60_000 });
+        var stats = new SystemStats();
+        _systemMonitor.GetCurrentStats().Returns(stats);
+        var recorded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var samples = 0;
+        _systemHistory.RecordSampleAsync(stats).Returns(_ =>
+        {
+            if (Interlocked.Increment(ref samples) == 2)
+                recorded.TrySetResult();
+            return Task.CompletedTask;
+        });
+
+        await _service.StartAsync(cancellationToken);
+        await _service.PollingStartedTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        _service.UpdatePollingInterval(100);
+
+        await recorded.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        _networkMonitor.Received().Poll();
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -269,8 +290,7 @@ public class NetworkPollingBackgroundServiceTests : IAsyncDisposable
         try
         {
             await serviceWithAppTracking.StartAsync(cts.Token);
-            if (serviceWithAppTracking.PollingStartedTask is not null)
-                await serviceWithAppTracking.PollingStartedTask;
+            await serviceWithAppTracking.PollingStartedTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
             await Task.Delay(2000, cancellationToken);
         }
         catch (OperationCanceledException) { }
@@ -301,8 +321,7 @@ public class NetworkPollingBackgroundServiceTests : IAsyncDisposable
         try
         {
             await _service.StartAsync(cts.Token);
-            if (_service.PollingStartedTask is not null)
-                await _service.PollingStartedTask;
+            await _service.PollingStartedTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
             await Task.Delay(2000, cancellationToken);
         }
         catch (OperationCanceledException) { }

@@ -22,6 +22,18 @@ public class TrayIconServiceTests
     private static TrayIconService CreateService() => new(Substitute.For<ITrayIconSizeProvider>());
 
     [Test]
+    public void LiveGraph_KeepsScrollingUntilAnOldSpikeLeavesTheFrame()
+    {
+        var history = new Queue<float>();
+        TrayIconService.EnqueueGraphSample(history, 0f, true).Should().BeTrue();
+        TrayIconService.EnqueueGraphSample(history, 1f, true).Should().BeTrue();
+        for (var i = 0; i < 16; i++)
+            TrayIconService.EnqueueGraphSample(history, 0f, true).Should().BeTrue();
+
+        TrayIconService.EnqueueGraphSample(history, 0f, true).Should().BeFalse();
+    }
+
+    [Test]
     [Arguments(16)]
     [Arguments(20)]
     [Arguments(24)]

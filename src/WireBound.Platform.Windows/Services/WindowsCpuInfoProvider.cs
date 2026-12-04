@@ -8,82 +8,70 @@ using WireBound.Platform.Abstract.Services;
 namespace WireBound.Platform.Windows.Services;
 
 /// <summary>
-/// Windows implementation of CPU info provider using Performance Counters
+/// Samples total and per-core Windows CPU counters from one snapshot.
 /// </summary>
 [SupportedOSPlatform("windows")]
-public sealed class WindowsCpuInfoProvider : ICpuInfoProvider, IDisposable
+public sealed class WindowsCpuInfoProvider : ICpuInfoProvider
 {
-    private readonly PerformanceCounter _cpuCounter;
-    private readonly PerformanceCounter _kernelCounter;
-    private readonly PerformanceCounter[] _perCoreCounters;
-    private readonly PerformanceCounter[] _perCoreKernelCounters;
-    private readonly int _processorCount;
+    private const string UsageCounter = "% Processor Time";
+    private const string KernelCounter = "% Privileged Time";
+    private readonly PerformanceCounterCategory _category = new("Processor");
+    private readonly string[] _coreInstances;
+    private readonly ProcessorSample[] _previousCoreSamples;
     private readonly string _processorName;
-    private bool _disposed;
+    private readonly double? _frequencyMhz;
+    private ProcessorSample _previousTotalSample;
+
+    private readonly record struct ProcessorSample(CounterSample? Usage, CounterSample? Kernel);
 
     public WindowsCpuInfoProvider()
     {
-        _processorCount = Environment.ProcessorCount;
-        _processorName = GetProcessorNameFromRegistry();
+        (_processorName, _frequencyMhz) = ReadProcessorMetadata();
 
-        // Initialize performance counters
-        _cpuCounter = new PerformanceCounter("Processor", "% Processor Time", "_Total", true);
-        _kernelCounter = new PerformanceCounter("Processor", "% Privileged Time", "_Total", true);
+        _coreInstances = new string[Environment.ProcessorCount];
+        _previousCoreSamples = new ProcessorSample[_coreInstances.Length];
+        for (var i = 0; i < _coreInstances.Length; i++)
+            _coreInstances[i] = i.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-        // Initialize per-core counters
-        _perCoreCounters = new PerformanceCounter[_processorCount];
-        _perCoreKernelCounters = new PerformanceCounter[_processorCount];
-        for (int i = 0; i < _processorCount; i++)
-        {
-            _perCoreCounters[i] = new PerformanceCounter("Processor", "% Processor Time", i.ToString(), true);
-            _perCoreKernelCounters[i] = new PerformanceCounter("Processor", "% Privileged Time", i.ToString(), true);
-        }
-
-        // First call to NextValue() returns 0, need to prime the counters
-        _ = _cpuCounter.NextValue();
-        _ = _kernelCounter.NextValue();
-        foreach (var counter in _perCoreCounters)
-        {
-            _ = counter.NextValue();
-        }
-        foreach (var counter in _perCoreKernelCounters)
-        {
-            _ = counter.NextValue();
-        }
+        var snapshot = _category.ReadCategory();
+        var usage = snapshot[UsageCounter];
+        var kernel = snapshot[KernelCounter];
+        _previousTotalSample = ReadSample(usage, kernel, "_Total");
+        for (var i = 0; i < _coreInstances.Length; i++)
+            _previousCoreSamples[i] = ReadSample(usage, kernel, _coreInstances[i]);
     }
 
-    private static string GetProcessorNameFromRegistry()
+    private static (string Name, double? FrequencyMhz) ReadProcessorMetadata()
     {
         try
         {
             using var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
-            return key?.GetValue("ProcessorNameString")?.ToString()?.Trim() ?? "Unknown Processor";
+            var name = key?.GetValue("ProcessorNameString")?.ToString()?.Trim() ?? "Unknown Processor";
+            return (name, key?.GetValue("~MHz") is int mhz ? mhz : null);
         }
         catch
         {
-            return "Unknown Processor";
+            return ("Unknown Processor", null);
         }
     }
 
     public string GetProcessorName() => _processorName;
 
-    public int GetProcessorCount() => _processorCount;
+    public int GetProcessorCount() => _coreInstances.Length;
 
     public CpuInfoData GetCpuInfo()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        var snapshot = _category.ReadCategory();
+        var usage = snapshot[UsageCounter];
+        var kernel = snapshot[KernelCounter];
+        var (totalUsage, totalKernelUsage) = Measure(ReadSample(usage, kernel, "_Total"), ref _previousTotalSample);
+        var perCoreUsage = new double[_coreInstances.Length];
+        var perCoreKernelUsage = new double[_coreInstances.Length];
 
-        var totalUsage = ClampPercent(_cpuCounter.NextValue());
-        var totalKernelUsage = Math.Min(totalUsage, ClampPercent(_kernelCounter.NextValue()));
-        var perCoreUsage = new double[_processorCount];
-        var perCoreKernelUsage = new double[_processorCount];
-
-        for (int i = 0; i < _processorCount; i++)
+        for (var i = 0; i < _coreInstances.Length; i++)
         {
-            perCoreUsage[i] = ClampPercent(_perCoreCounters[i].NextValue());
-            perCoreKernelUsage[i] = Math.Min(
-                perCoreUsage[i],
-                ClampPercent(_perCoreKernelCounters[i].NextValue()));
+            var current = ReadSample(usage, kernel, _coreInstances[i]);
+            (perCoreUsage[i], perCoreKernelUsage[i]) = Measure(current, ref _previousCoreSamples[i]);
         }
 
         return new CpuInfoData
@@ -92,54 +80,34 @@ public sealed class WindowsCpuInfoProvider : ICpuInfoProvider, IDisposable
             PerCoreUsagePercent = perCoreUsage,
             KernelUsagePercent = totalKernelUsage,
             PerCoreKernelUsagePercent = perCoreKernelUsage,
-            ProcessorCount = _processorCount,
-            FrequencyMhz = GetCurrentFrequency(),
+            ProcessorCount = _coreInstances.Length,
+            FrequencyMhz = _frequencyMhz,
             TemperatureCelsius = null // Would require WMI or LibreHardwareMonitor for temps
         };
     }
 
-    private static double ClampPercent(float value) =>
-        float.IsFinite(value) ? Math.Clamp(value, 0, 100) : 0;
+    private static ProcessorSample ReadSample(InstanceDataCollection? usage, InstanceDataCollection? kernel, string instance) =>
+        new(usage?[instance]?.Sample, kernel?[instance]?.Sample);
 
-    private double? GetCurrentFrequency()
+    private static (double Usage, double Kernel) Measure(ProcessorSample current, ref ProcessorSample previous)
     {
-        try
-        {
-            // Get base frequency from registry
-            using var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
-            var mhz = key?.GetValue("~MHz");
-            if (mhz is int mhzValue)
-            {
-                return mhzValue;
-            }
-        }
-        catch
-        {
-            // Ignore errors
-        }
+        var usage = CalculatePercentage(previous.Usage, current.Usage);
+        var kernel = CalculatePercentage(previous.Kernel, current.Kernel);
+        previous = current;
+        return (usage, Math.Min(usage, kernel));
+    }
 
-        return null;
+    private static double CalculatePercentage(CounterSample? previous, CounterSample? current)
+    {
+        if (previous is not { } before || current is not { } after)
+            return 0;
+
+        var value = CounterSample.Calculate(before, after);
+        return float.IsFinite(value) ? Math.Clamp(value, 0, 100) : 0;
     }
 
     public bool SupportsPerCoreUsage => true;
     public bool SupportsTemperature => false; // Would need LibreHardwareMonitor
     public bool SupportsFrequency => true;
 
-    public void Dispose()
-    {
-        if (_disposed) return;
-
-        _cpuCounter.Dispose();
-        _kernelCounter.Dispose();
-        foreach (var counter in _perCoreCounters)
-        {
-            counter.Dispose();
-        }
-        foreach (var counter in _perCoreKernelCounters)
-        {
-            counter.Dispose();
-        }
-
-        _disposed = true;
-    }
 }

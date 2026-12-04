@@ -303,9 +303,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (_isLoading) return;
+
         if (PerformanceModeEnabled)
         {
             _pollingService.SetAdaptivePolling(true, value);
+        }
+        else
+        {
+            _pollingService.UpdatePollingInterval(value);
         }
         ScheduleAutoSave();
     }

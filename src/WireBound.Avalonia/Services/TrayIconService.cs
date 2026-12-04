@@ -38,9 +38,11 @@ public sealed class TrayIconService : ITrayIconService
 
     // Activity graph data - stores last N readings for the mini-graphs
     private const int GraphHistorySize = 16;
-    private readonly Queue<(float download, float upload)> _activityHistory = new();
-    private readonly Queue<float> _cpuHistory = new();
-    private readonly Queue<float> _ramHistory = new();
+    private const float GraphBarHeight = IconSize - 3;
+    private readonly Queue<(float download, float upload)> _activityHistory = new(GraphHistorySize);
+    private readonly Queue<float> _cpuHistory = new(GraphHistorySize);
+    private readonly Queue<float> _ramHistory = new(GraphHistorySize);
+    private (TrayIconMode Mode, int Size, MemoryPressureLevel Pressure)? _renderedGraph;
     private long _autoScaleMaxSpeed = 1_000_000; // 1 MB/s default, auto-adjusts
 
     // Last metric values (used for tooltip composition)
@@ -223,7 +225,7 @@ public sealed class TrayIconService : ITrayIconService
             };
 
             // Create a programmatic icon
-            SetTrayIcon(CreateIconBitmap());
+            SetTrayIcon(CreateIconForCurrentMode());
 
             // Click to show window
             _trayIcon.Clicked += (_, _) => ShowMainWindow();
@@ -250,19 +252,27 @@ public sealed class TrayIconService : ITrayIconService
     /// graph one second later. <see cref="TrayIconMode.AppIcon"/> (or a failed
     /// render) falls back to the brand PNG.
     /// </summary>
-    private WindowIcon? CreateIconBitmap() => CreateIconForCurrentMode();
-
-    /// <summary>
-    /// Renders the icon appropriate for the current <see cref="IconMode"/>,
-    /// falling back to the static brand icon when a graph can't be produced.
-    /// </summary>
-    private WindowIcon? CreateIconForCurrentMode() => _iconMode switch
+    private WindowIcon? CreateIconForCurrentMode()
     {
-        TrayIconMode.Traffic => CreateActivityGraphIcon() ?? CreateStaticIcon(),
-        TrayIconMode.Cpu => CreateMetricGraphIcon(_cpuHistory, ChartColors.CpuColor) ?? CreateStaticIcon(),
-        TrayIconMode.Ram => CreateMetricGraphIcon(_ramHistory, ChartColors.MemoryColor) ?? CreateStaticIcon(),
-        _ => CreateStaticIcon(),
-    };
+        _renderedGraph = null;
+        var pixelSize = GetPhysicalIconSize();
+        return RenderLiveIcon(_iconMode, pixelSize) ?? CreateStaticIcon();
+    }
+
+    private WindowIcon? RenderLiveIcon(TrayIconMode mode, int pixelSize)
+    {
+        var icon = mode switch
+        {
+            TrayIconMode.Traffic => CreateActivityGraphIcon(pixelSize),
+            TrayIconMode.Cpu => CreateMetricGraphIcon(_cpuHistory, ChartColors.CpuColor, pixelSize),
+            TrayIconMode.Ram => CreateMetricGraphIcon(_ramHistory, ChartColors.MemoryColor, pixelSize),
+            _ => null,
+        };
+        if (icon is not null)
+            _renderedGraph = (mode, pixelSize, _memoryPressureLevel);
+
+        return icon;
+    }
 
     /// <summary>
     /// Creates the static tray icon at the taskbar's exact physical size from
@@ -360,7 +370,8 @@ public sealed class TrayIconService : ITrayIconService
         // Dispatch to UI thread if not already on it
         if (!Dispatcher.UIThread.CheckAccess())
         {
-            Dispatcher.UIThread.Post(() => UpdateMetrics(downloadSpeedBps, uploadSpeedBps, cpuPercent, ramPercent));
+            Dispatcher.UIThread.Post(() => UpdateMetrics(downloadSpeedBps, uploadSpeedBps, cpuPercent, ramPercent),
+                DispatcherPriority.Background);
             return;
         }
 
@@ -382,35 +393,68 @@ public sealed class TrayIconService : ITrayIconService
         }
 
         var effectiveMax = (float)_autoScaleMaxSpeed;
-        Enqueue(_activityHistory, (
-            Math.Min(1f, downloadSpeedBps / effectiveMax),
-            Math.Min(1f, uploadSpeedBps / effectiveMax)));
+        var download = Math.Min(1f, downloadSpeedBps / effectiveMax);
+        var upload = Math.Min(1f, uploadSpeedBps / effectiveMax);
+        var traffic = download * GraphBarHeight > 0.5f || upload * GraphBarHeight > 0.5f
+            ? (download, upload)
+            : (0f, 0f);
 
-        // CPU/RAM are percentages (0-100); normalize to 0-1 for the graph.
-        Enqueue(_cpuHistory, (float)Math.Clamp(cpuPercent / 100.0, 0, 1));
-        Enqueue(_ramHistory, (float)Math.Clamp(ramPercent / 100.0, 0, 1));
+        var mode = _iconMode;
+        var trafficChanged = EnqueueGraphSample(_activityHistory, traffic, mode == TrayIconMode.Traffic);
+        var cpuChanged = EnqueueGraphSample(_cpuHistory, NormalizePercent(cpuPercent), mode == TrayIconMode.Cpu);
+        var ramChanged = EnqueueGraphSample(_ramHistory, NormalizePercent(ramPercent), mode == TrayIconMode.Ram);
 
-        // Render at most one icon for the active mode (AppIcon renders nothing here).
-        var icon = _iconMode switch
+        if (mode == TrayIconMode.AppIcon)
         {
-            TrayIconMode.Traffic => CreateActivityGraphIcon(),
-            TrayIconMode.Cpu => CreateMetricGraphIcon(_cpuHistory, ChartColors.CpuColor),
-            TrayIconMode.Ram => CreateMetricGraphIcon(_ramHistory, ChartColors.MemoryColor),
-            TrayIconMode.AppIcon when _lastIconPixelSize != GetPhysicalIconSize() => CreateStaticIcon(),
-            _ => null,
-        };
-        SetTrayIcon(icon);
+            if (_trayIcon.IsVisible && _lastIconPixelSize != GetPhysicalIconSize())
+                SetTrayIcon(CreateStaticIcon());
+        }
+        else
+        {
+            var pixelSize = GetPhysicalIconSize();
+            if (trafficChanged || cpuChanged || ramChanged || _renderedGraph != (mode, pixelSize, _memoryPressureLevel))
+            {
+                // Retry a failed frame on the next sample, even if its inputs stabilize.
+                _renderedGraph = null;
+                SetTrayIcon(RenderLiveIcon(mode, pixelSize));
+            }
+        }
 
-        RefreshTooltip();
+        if (_trayIcon.IsVisible)
+            RefreshTooltip();
     }
 
-    private static void Enqueue<T>(Queue<T> history, T value)
+    private static float NormalizePercent(double percent)
     {
-        history.Enqueue(value);
-        while (history.Count > GraphHistorySize)
+        var normalized = (float)Math.Clamp(percent / 100.0, 0, 1);
+        return normalized * GraphBarHeight > 0.5f ? normalized : 0f;
+    }
+
+    internal static bool EnqueueGraphSample<T>(Queue<T> history, T value, bool trackChanges)
+    {
+        var changed = false;
+        if (history.Count == GraphHistorySize)
         {
+            if (trackChanges)
+            {
+                // A full history shifts left. It draws the same frame only when every sample matches.
+                foreach (var sample in history)
+                {
+                    if (EqualityComparer<T>.Default.Equals(sample, value))
+                        continue;
+
+                    changed = true;
+                    break;
+                }
+            }
             history.Dequeue();
         }
+        else
+        {
+            changed = trackChanges;
+        }
+        history.Enqueue(value);
+        return changed;
     }
 
     /// <inheritdoc />
@@ -470,11 +514,11 @@ public sealed class TrayIconService : ITrayIconService
     /// Creates a Task Manager-style activity graph icon showing network activity.
     /// The graph shows download (cyan) and upload (pink) as stacked area bars.
     /// </summary>
-    private WindowIcon? CreateActivityGraphIcon()
+    private WindowIcon? CreateActivityGraphIcon(int pixelSize)
     {
         try
         {
-            using var surface = RenderActivityGraphSurface(GetPhysicalIconSize());
+            using var surface = RenderActivityGraphSurface(pixelSize);
             return CreateWindowIconFromSurface(surface);
         }
         catch (Exception ex)
@@ -511,18 +555,15 @@ public sealed class TrayIconService : ITrayIconService
             };
 
             // Draw the activity bars
-            var history = _activityHistory.ToArray();
-            var graphWidth = IconSize - 2; // Leave 1px padding on each side
-            var graphHeight = IconSize - 2;
-            var barWidth = (float)graphWidth / GraphHistorySize;
+            var barWidth = (float)(IconSize - 2) / GraphHistorySize;
 
-            for (int i = 0; i < history.Length; i++)
+            var i = 0;
+            foreach (var (download, upload) in _activityHistory)
             {
-                var (download, upload) = history[i];
-                var x = 1 + i * barWidth;
+                var x = 1 + i++ * barWidth;
 
                 // Draw download bar (from bottom up)
-                var downloadHeight = download * (graphHeight - 1);
+                var downloadHeight = download * GraphBarHeight;
                 if (downloadHeight > 0.5f)
                 {
                     canvas.DrawRect(
@@ -532,7 +573,7 @@ public sealed class TrayIconService : ITrayIconService
                 }
 
                 // Draw upload bar (stacked on top of download, or from bottom if no download)
-                var uploadHeight = upload * (graphHeight - 1);
+                var uploadHeight = upload * GraphBarHeight;
                 if (uploadHeight > 0.5f)
                 {
                     var uploadY = IconSize - 1 - downloadHeight - uploadHeight;
@@ -544,7 +585,7 @@ public sealed class TrayIconService : ITrayIconService
             }
 
             // If no history, show a flat line at the bottom
-            if (history.Length == 0)
+            if (_activityHistory.Count == 0)
             {
                 DrawEmptyBaseline(canvas, new SKColor(0, 229, 255, 100));
             }
@@ -562,11 +603,11 @@ public sealed class TrayIconService : ITrayIconService
     /// Creates a single-series graph icon (used for CPU and RAM modes), drawing the
     /// normalized history as bars from the bottom up in the supplied series color.
     /// </summary>
-    private WindowIcon? CreateMetricGraphIcon(Queue<float> history, SKColor seriesColor)
+    private WindowIcon? CreateMetricGraphIcon(Queue<float> history, SKColor seriesColor, int pixelSize)
     {
         try
         {
-            using var surface = RenderMetricGraphSurface(history, seriesColor, GetPhysicalIconSize());
+            using var surface = RenderMetricGraphSurface(history, seriesColor, pixelSize);
             return CreateWindowIconFromSurface(surface);
         }
         catch (Exception ex)
@@ -593,18 +634,15 @@ public sealed class TrayIconService : ITrayIconService
                 Style = SKPaintStyle.Fill
             };
 
-            var data = history.ToArray();
-            var graphWidth = IconSize - 2;
-            var graphHeight = IconSize - 2;
-            var barWidth = (float)graphWidth / GraphHistorySize;
+            var barWidth = (float)(IconSize - 2) / GraphHistorySize;
 
-            for (int i = 0; i < data.Length; i++)
+            var i = 0;
+            foreach (var value in history)
             {
-                var value = data[i];
-                var barHeight = value * (graphHeight - 1);
+                var x = 1 + i++ * barWidth;
+                var barHeight = value * GraphBarHeight;
                 if (barHeight > 0.5f)
                 {
-                    var x = 1 + i * barWidth;
                     canvas.DrawRect(
                         x, IconSize - 1 - barHeight,
                         Math.Max(1, barWidth - 0.5f), barHeight,
@@ -612,7 +650,7 @@ public sealed class TrayIconService : ITrayIconService
                 }
             }
 
-            if (data.Length == 0)
+            if (history.Count == 0)
             {
                 DrawEmptyBaseline(canvas, seriesColor.WithAlpha(100));
             }
@@ -744,7 +782,7 @@ public sealed class TrayIconService : ITrayIconService
         }
 
         _mainWindow.Hide();
-        _trayIcon.IsVisible = true;
+        UpdateTrayIconVisibility();
 
         Log.Debug("Main window hidden to tray");
     }
@@ -798,17 +836,14 @@ public sealed class TrayIconService : ITrayIconService
     {
         if (_trayIcon == null) return;
 
-        // Live metric modes (traffic/CPU/RAM) keep the icon permanently visible.
-        if (IsLiveMode)
+        var visible = IsLiveMode || _mainWindow?.IsVisible != true || _minimizeToTray;
+        if (visible && !_trayIcon.IsVisible)
         {
-            _trayIcon.IsVisible = true;
-            return;
+            if (!IsLiveMode && _lastIconPixelSize != GetPhysicalIconSize())
+                SetTrayIcon(CreateStaticIcon());
+            RefreshTooltip();
         }
-
-        // Static app-icon mode: the icon's only job is to provide access while
-        // the window is hidden, so keep it visible when the window is hidden,
-        // and otherwise show it only when it serves the minimize-to-tray purpose.
-        _trayIcon.IsVisible = _mainWindow?.IsVisible != true || _minimizeToTray;
+        _trayIcon.IsVisible = visible;
     }
 
     /// <inheritdoc />

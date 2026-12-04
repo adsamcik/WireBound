@@ -235,7 +235,7 @@ public class SettingsViewModelTests : IAsyncDisposable
     #region Auto-Save Scheduling Tests
 
     [Test]
-    public async Task PollingIntervalMs_WhenChanged_SchedulesAutoSave()
+    public async Task PollingIntervalMs_WhenChanged_UpdatesMonitoringAndSchedulesAutoSave()
     {
         // Arrange
         var viewModel = CreateViewModel();
@@ -251,6 +251,7 @@ public class SettingsViewModelTests : IAsyncDisposable
         await viewModel.PendingAutoSaveTask!;
 
         // Assert
+        _pollingService.Received(1).UpdatePollingInterval(2000);
         await _persistence.Received().SaveSettingsAsync(Arg.Any<AppSettings>());
     }
 

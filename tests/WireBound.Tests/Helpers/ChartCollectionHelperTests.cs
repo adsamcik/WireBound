@@ -16,6 +16,22 @@ public class ChartCollectionHelperTests
 
     private static DateTimePoint Point(DateTime dt, double value = 0) => new(dt, value);
 
+    [Test]
+    public void HistoryRefresh_CombinesWithQueuedSamplesWithoutDroppingOrRepeatingPoints()
+    {
+        var now = DateTime.Now;
+        var cutoff = now.AddSeconds(-60);
+        var points = new BatchObservableCollection<DateTimePoint>();
+        ChartCollectionHelper.AppendLivePoint(points, now, 3);
+
+        ChartCollectionHelper.ApplyHistorySnapshot(points,
+            [Point(now.AddSeconds(-2), 1), Point(now.AddSeconds(-1), 2)], cutoff);
+        ChartCollectionHelper.AppendLivePoint(points, now.AddSeconds(-1), 2);
+        ChartCollectionHelper.AppendLivePoint(points, now.AddSeconds(1), 4);
+
+        points.Select(point => point.Value).Should().Equal(1, 2, 3, 4);
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // TrimBeforeCutoff Tests
     // ═══════════════════════════════════════════════════════════════════════

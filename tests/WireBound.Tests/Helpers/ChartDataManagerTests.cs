@@ -227,6 +227,23 @@ public class ChartDataManagerTests
     }
 
     [Test]
+    public void LoadHistory_PreservesLiveSamplesThatArrivedDuringTheQuery()
+    {
+        var manager = new ChartDataManager(maxBufferSize: 3);
+        var now = DateTime.Now;
+        manager.AddDataPoint(now, 300, 30);
+
+        manager.LoadHistory([
+            (now.AddSeconds(-3), 10, 1),
+            (now.AddSeconds(-2), 20, 2),
+            (now.AddSeconds(-1), 30, 3)]);
+
+        manager.GetRawData().Select(sample => sample.Download).Should().Equal(20, 30, 300);
+        manager.SampleCount.Should().Be(4);
+        manager.AverageDownloadBps.Should().Be(90);
+    }
+
+    [Test]
     public void LoadHistory_EmptyEnumerable_NoChange()
     {
         // Arrange

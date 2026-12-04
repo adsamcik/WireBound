@@ -35,8 +35,7 @@ public sealed class LinuxCpuInfoProvider : ICpuInfoProvider
         {
             if (File.Exists("/proc/cpuinfo"))
             {
-                var lines = File.ReadAllLines("/proc/cpuinfo");
-                foreach (var line in lines)
+                foreach (var line in File.ReadLines("/proc/cpuinfo"))
                 {
                     if (line.StartsWith("model name", StringComparison.OrdinalIgnoreCase))
                     {
@@ -74,9 +73,7 @@ public sealed class LinuxCpuInfoProvider : ICpuInfoProvider
         {
             if (File.Exists("/proc/stat"))
             {
-                var lines = File.ReadAllLines("/proc/stat");
-
-                foreach (var line in lines)
+                foreach (var line in File.ReadLines("/proc/stat"))
                 {
                     if (line.StartsWith("cpu ", StringComparison.Ordinal))
                     {
@@ -130,6 +127,11 @@ public sealed class LinuxCpuInfoProvider : ICpuInfoProvider
                             _previousKernel[coreId] = kernel;
                         }
                     }
+                    else
+                    {
+                        // Everything after the per-CPU rows is unrelated to CPU timing.
+                        break;
+                    }
                 }
             }
         }
@@ -166,19 +168,21 @@ public sealed class LinuxCpuInfoProvider : ICpuInfoProvider
     internal static (long idle, long total, long kernel) ParseCpuTimings(string line)
     {
         // Format: cpu user nice system idle iowait irq softirq steal guest guest_nice
-        var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
-        if (parts.Length < 5)
+        ReadOnlySpan<char> text = line;
+        // Leave room for the trailing guest fields after the eight timing fields.
+        Span<Range> parts = stackalloc Range[10];
+        var count = text.Split(parts, ' ', StringSplitOptions.RemoveEmptyEntries);
+        if (count < 5)
             return (0, 0, 0);
 
-        long user = long.Parse(parts[1], CultureInfo.InvariantCulture);
-        long nice = long.Parse(parts[2], CultureInfo.InvariantCulture);
-        long system = long.Parse(parts[3], CultureInfo.InvariantCulture);
-        long idle = long.Parse(parts[4], CultureInfo.InvariantCulture);
-        long iowait = parts.Length > 5 ? long.Parse(parts[5], CultureInfo.InvariantCulture) : 0;
-        long irq = parts.Length > 6 ? long.Parse(parts[6], CultureInfo.InvariantCulture) : 0;
-        long softirq = parts.Length > 7 ? long.Parse(parts[7], CultureInfo.InvariantCulture) : 0;
-        long steal = parts.Length > 8 ? long.Parse(parts[8], CultureInfo.InvariantCulture) : 0;
+        long user = long.Parse(text[parts[1]], CultureInfo.InvariantCulture);
+        long nice = long.Parse(text[parts[2]], CultureInfo.InvariantCulture);
+        long system = long.Parse(text[parts[3]], CultureInfo.InvariantCulture);
+        long idle = long.Parse(text[parts[4]], CultureInfo.InvariantCulture);
+        long iowait = count > 5 ? long.Parse(text[parts[5]], CultureInfo.InvariantCulture) : 0;
+        long irq = count > 6 ? long.Parse(text[parts[6]], CultureInfo.InvariantCulture) : 0;
+        long softirq = count > 7 ? long.Parse(text[parts[7]], CultureInfo.InvariantCulture) : 0;
+        long steal = count > 8 ? long.Parse(text[parts[8]], CultureInfo.InvariantCulture) : 0;
 
         long total = user + nice + system + idle + iowait + irq + softirq + steal;
         long idleTotal = idle + iowait;

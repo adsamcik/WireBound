@@ -9,7 +9,8 @@ namespace WireBound.Avalonia.Helpers;
 /// </summary>
 public class ChartDataManager
 {
-    private readonly CircularBuffer<(DateTime Time, long Download, long Upload)> _dataBuffer;
+    private volatile CircularBuffer<(DateTime Time, long Download, long Upload)> _dataBuffer;
+    private readonly Lock _bufferWriteLock = new();
     private readonly int _maxDisplayPoints;
 
     // Statistics tracking (thread-safe via Interlocked)
@@ -97,8 +98,11 @@ public class ChartDataManager
     /// <param name="uploadBps">Upload speed in bytes per second</param>
     public void AddDataPoint(DateTime time, long downloadBps, long uploadBps)
     {
-        _dataBuffer.Add((time, downloadBps, uploadBps));
-        UpdateStatistics(downloadBps, uploadBps);
+        lock (_bufferWriteLock)
+        {
+            _dataBuffer.Add((time, downloadBps, uploadBps));
+            UpdateStatistics(downloadBps, uploadBps);
+        }
     }
 
     /// <summary>
@@ -190,8 +194,11 @@ public class ChartDataManager
     /// </summary>
     public void Clear()
     {
-        _dataBuffer.Clear();
-        ResetStatistics();
+        lock (_bufferWriteLock)
+        {
+            _dataBuffer.Clear();
+            ResetStatistics();
+        }
     }
 
     /// <summary>
@@ -213,10 +220,21 @@ public class ChartDataManager
     /// <param name="history">Historical data points to load</param>
     public void LoadHistory(IEnumerable<(DateTime Time, long Download, long Upload)> history)
     {
-        foreach (var (time, download, upload) in history)
+        var storedSamples = history.ToArray();
+        if (storedSamples.Length == 0) return;
+
+        lock (_bufferWriteLock)
         {
-            _dataBuffer.Add((time, download, upload));
-            UpdateStatistics(download, upload);
+            // The first live samples can arrive while the history query is still running.
+            // Publish one ordered buffer so trimming and downsampling see them in time order.
+            var merged = new CircularBuffer<(DateTime Time, long Download, long Upload)>(MaxBufferSize);
+            foreach (var sample in storedSamples.Concat(_dataBuffer.AsEnumerable()).OrderBy(sample => sample.Time))
+                merged.Add(sample);
+
+            foreach (var (_, download, upload) in storedSamples)
+                UpdateStatistics(download, upload);
+
+            _dataBuffer = merged;
         }
     }
 }

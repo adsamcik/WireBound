@@ -30,7 +30,7 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
     private readonly CancellationTokenSource _cts = new();
     private CancellationTokenSource? _timeRangeCts;
     private bool _disposed;
-    private bool _isViewActive;
+    private volatile bool _isViewActive;
     private readonly ChartDataManager _chartDataManager = new(maxBufferSize: 3600, maxDisplayPoints: 300);
     private readonly BatchObservableCollection<DateTimePoint> _downloadSpeedPoints = new();
     private readonly BatchObservableCollection<DateTimePoint> _uploadSpeedPoints = new();
@@ -41,9 +41,7 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
 
     // Latest-wins coalescing: only one UI post in-flight at a time per event type
     private NetworkStats? _pendingNetworkStats;
-    private int _networkUpdateQueued;
     private SystemStats? _pendingSystemStats;
-    private int _systemUpdateQueued;
 
     // Cached formatted values to avoid string allocation when value unchanged
     private long _lastDownloadBps = -1;
@@ -184,7 +182,7 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
             // Update UI on dispatcher thread — only lightweight collection swap
             await _dispatcher.InvokeAsync(() =>
             {
-                if (token.IsCancellationRequested) return;
+                if (token.IsCancellationRequested || rangeSeconds != (SelectedTimeRange?.Seconds ?? 60)) return;
 
                 // Update statistics display from ChartDataManager
                 PeakDownloadSpeed = ByteFormatter.FormatSpeed(_chartDataManager.PeakDownloadBps);
@@ -192,13 +190,13 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
                 AverageDownloadSpeed = ByteFormatter.FormatSpeed(_chartDataManager.AverageDownloadBps);
                 AverageUploadSpeed = ByteFormatter.FormatSpeed(_chartDataManager.AverageUploadBps);
 
-                _downloadSpeedPoints.AddRange(downloadPoints);
-                _uploadSpeedPoints.AddRange(uploadPoints);
+                var cutoff = DateTime.Now.AddSeconds(-rangeSeconds);
+                ChartCollectionHelper.ApplyHistorySnapshot(_downloadSpeedPoints, downloadPoints, cutoff);
+                ChartCollectionHelper.ApplyHistorySnapshot(_uploadSpeedPoints, uploadPoints, cutoff);
 
                 // Update axis limits
                 if (XAxes.Length > 0 && downloadPoints.Count > 0)
                 {
-                    var cutoff = DateTime.Now.AddSeconds(-rangeSeconds);
                     XAxes[0].MinLimit = cutoff.Ticks;
                     XAxes[0].MaxLimit = DateTime.Now.Ticks;
                 }
@@ -229,8 +227,11 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
             var rangeSeconds = SelectedTimeRange?.Seconds ?? 60;
             var (downloadPoints, uploadPoints) = await _chartDataManager.GetDisplayDataAsync(rangeSeconds);
 
-            _downloadSpeedPoints.ReplaceAll(downloadPoints);
-            _uploadSpeedPoints.ReplaceAll(uploadPoints);
+            if (_disposed || !_isViewActive || rangeSeconds != (SelectedTimeRange?.Seconds ?? 60)) return;
+
+            var cutoff = DateTime.Now.AddSeconds(-rangeSeconds);
+            ChartCollectionHelper.ApplyHistorySnapshot(_downloadSpeedPoints, downloadPoints, cutoff);
+            ChartCollectionHelper.ApplyHistorySnapshot(_uploadSpeedPoints, uploadPoints, cutoff);
 
             // Update statistics
             PeakDownloadSpeed = ByteFormatter.FormatSpeed(_chartDataManager.PeakDownloadBps);
@@ -241,7 +242,6 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
             // Update axis limits
             if (XAxes.Length > 0 && downloadPoints.Count > 0)
             {
-                var cutoff = DateTime.Now.AddSeconds(-rangeSeconds);
                 XAxes[0].MinLimit = cutoff.Ticks;
                 XAxes[0].MaxLimit = DateTime.Now.Ticks;
             }
@@ -256,28 +256,22 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
 
-        Volatile.Write(ref _pendingNetworkStats, stats);
-        if (Interlocked.Exchange(ref _networkUpdateQueued, 1) == 1) return;
+        _chartDataManager.AddDataPoint(stats.Timestamp, stats.DownloadSpeedBps, stats.UploadSpeedBps);
+        if (!_isViewActive || Interlocked.Exchange(ref _pendingNetworkStats, stats) is not null) return;
 
         _dispatcher.Post(() =>
         {
-            if (_disposed) return;
-            var pending = _pendingNetworkStats;
-            Interlocked.Exchange(ref _networkUpdateQueued, 0);
-            if (pending != null) UpdateUI(pending);
+            var pending = Interlocked.Exchange(ref _pendingNetworkStats, null);
+            if (!_disposed && pending != null) UpdateUI(pending);
         }, UiDispatcherPriority.Background);
     }
 
     private void UpdateUI(Core.Models.NetworkStats stats)
     {
-        var now = DateTime.Now;
-
-        // Always buffer data (needed for chart history even when not visible)
-        _chartDataManager.AddDataPoint(now, stats.DownloadSpeedBps, stats.UploadSpeedBps);
-
         // Skip all UI updates when view is not active
         if (!_isViewActive) return;
 
+        var now = stats.Timestamp;
         if (_lastDownloadBps != stats.DownloadSpeedBps)
         {
             _lastDownloadBps = stats.DownloadSpeedBps;
@@ -321,8 +315,8 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
             var rangeSeconds = SelectedTimeRange?.Seconds ?? 60;
             var cutoff = now.AddSeconds(-rangeSeconds);
 
-            _downloadSpeedPoints.Add(new DateTimePoint(now, stats.DownloadSpeedBps));
-            _uploadSpeedPoints.Add(new DateTimePoint(now, stats.UploadSpeedBps));
+            ChartCollectionHelper.AppendLivePoint(_downloadSpeedPoints, now, stats.DownloadSpeedBps);
+            ChartCollectionHelper.AppendLivePoint(_uploadSpeedPoints, now, stats.UploadSpeedBps);
 
             // Remove old points from display collections
             ChartCollectionHelper.TrimBeforeCutoff(_downloadSpeedPoints, cutoff);
@@ -368,8 +362,9 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
 
         if (token.IsCancellationRequested) return;
 
-        _downloadSpeedPoints.ReplaceAll(downloadPoints);
-        _uploadSpeedPoints.ReplaceAll(uploadPoints);
+        var cutoff = DateTime.Now.AddSeconds(-rangeSeconds);
+        ChartCollectionHelper.ApplyHistorySnapshot(_downloadSpeedPoints, downloadPoints, cutoff);
+        ChartCollectionHelper.ApplyHistorySnapshot(_uploadSpeedPoints, uploadPoints, cutoff);
     }
 
     /// <summary>
@@ -379,15 +374,12 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
     {
         if (_disposed || !_isViewActive || (!ShowCpuOverlay && !ShowMemoryOverlay)) return;
 
-        Volatile.Write(ref _pendingSystemStats, stats);
-        if (Interlocked.Exchange(ref _systemUpdateQueued, 1) == 1) return;
+        if (Interlocked.Exchange(ref _pendingSystemStats, stats) is not null) return;
 
         _dispatcher.Post(() =>
         {
-            if (_disposed) return;
-            var pending = _pendingSystemStats;
-            Interlocked.Exchange(ref _systemUpdateQueued, 0);
-            if (pending != null) UpdateSystemOverlays(pending);
+            var pending = Interlocked.Exchange(ref _pendingSystemStats, null);
+            if (!_disposed && _isViewActive && pending != null) UpdateSystemOverlays(pending);
         }, UiDispatcherPriority.Background);
     }
 

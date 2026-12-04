@@ -34,12 +34,13 @@ public sealed class NetworkPollingBackgroundService : BackgroundService, INetwor
     private readonly object _snapshotBufferLock = new();
     private PeriodicTimer? _timer;
     private readonly object _timerLock = new();
-    private TaskCompletionSource? _pollingStarted;
+    private bool _hasIntervalOverride;
+    private readonly TaskCompletionSource _pollingStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>
     /// Completes when the polling loop has started. Exposed for testability.
     /// </summary>
-    internal Task? PollingStartedTask => _pollingStarted?.Task;
+    internal Task PollingStartedTask => _pollingStarted.Task;
 
     // Adaptive polling state
     private volatile bool _adaptivePollingEnabled;
@@ -170,7 +171,6 @@ public sealed class NetworkPollingBackgroundService : BackgroundService, INetwor
 
         // Load settings
         var settings = await _persistence.GetSettingsAsync().ConfigureAwait(false);
-        _pollIntervalMs = settings.PollingIntervalMs;
         _saveIntervalSeconds = settings.SaveIntervalSeconds;
         _networkMonitor.SetUseIpHelperApi(settings.UseIpHelperApi);
 
@@ -180,9 +180,6 @@ public sealed class NetworkPollingBackgroundService : BackgroundService, INetwor
         _memoryFreeFloorBytes = (long)settings.MemoryFreeFloorMb * 1024 * 1024;
         _memoryAlertCooldownSeconds = settings.MemoryAlertCooldownSeconds;
         _memoryAlertSustainedSeconds = settings.MemoryAlertSustainedSeconds;
-
-        _logger.LogInformation("Polling interval: {PollIntervalMs}ms, Save interval: {SaveIntervalSeconds}s",
-            _pollIntervalMs, _saveIntervalSeconds);
 
         // Initialize adaptive polling from settings
         if (settings.PerformanceModeEnabled)
@@ -205,29 +202,23 @@ public sealed class NetworkPollingBackgroundService : BackgroundService, INetwor
         _systemStatsAggregationStopwatch.Start();
         _retentionCleanupStopwatch.Start();
 
-        // Use PeriodicTimer for more consistent timing than Task.Delay
-        _timer = new PeriodicTimer(TimeSpan.FromMilliseconds(_pollIntervalMs));
+        PeriodicTimer timer;
+        lock (_timerLock)
+        {
+            if (!_hasIntervalOverride)
+                _pollIntervalMs = Math.Clamp(settings.PollingIntervalMs, MinPollingIntervalMs, MaxPollingIntervalMs);
+            _timer = timer = new PeriodicTimer(TimeSpan.FromMilliseconds(_pollIntervalMs));
+        }
 
-        _pollingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _logger.LogInformation("Polling interval: {PollIntervalMs}ms, Save interval: {SaveIntervalSeconds}s",
+            _pollIntervalMs, _saveIntervalSeconds);
+
         _pollingStarted.TrySetResult();
 
         try
         {
-            while (!stoppingToken.IsCancellationRequested)
+            while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
-                try
-                {
-                    // WaitForNextTickAsync throws ObjectDisposedException when timer is
-                    // replaced by UpdatePollingInterval — we catch that and loop with the new timer.
-                    if (!await _timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
-                        break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    // Timer was replaced by UpdatePollingInterval — continue with new instance
-                    continue;
-                }
-
                 try
                 {
                     // Poll network stats
@@ -363,7 +354,11 @@ public sealed class NetworkPollingBackgroundService : BackgroundService, INetwor
         _logger.LogInformation("Network polling service stopping");
 
         // Dispose the polling timer
-        _timer?.Dispose();
+        lock (_timerLock)
+        {
+            _timer = null;
+            timer.Dispose();
+        }
 
         // Flush any remaining buffered snapshots
         try
@@ -414,13 +409,15 @@ public sealed class NetworkPollingBackgroundService : BackgroundService, INetwor
             milliseconds = MaxPollingIntervalMs;
         }
 
-        _pollIntervalMs = milliseconds;
-
-        // Recreate the timer so the new interval takes effect immediately
         lock (_timerLock)
         {
-            _timer?.Dispose();
-            _timer = new PeriodicTimer(TimeSpan.FromMilliseconds(milliseconds));
+            _hasIntervalOverride = true;
+            if (_pollIntervalMs == milliseconds)
+                return;
+
+            if (_timer is not null)
+                _timer.Period = TimeSpan.FromMilliseconds(milliseconds);
+            _pollIntervalMs = milliseconds;
         }
 
         _logger.LogInformation("Polling interval updated to {Interval}ms", milliseconds);

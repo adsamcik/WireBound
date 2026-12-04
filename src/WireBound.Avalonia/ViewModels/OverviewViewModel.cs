@@ -41,7 +41,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
     private readonly ISystemSnapshotRepository? _systemSnapshotRepository;
     private readonly ILogger<OverviewViewModel>? _logger;
     private bool _disposed;
-    private bool _isViewActive;
+    private volatile bool _isViewActive;
 
     // Chart data collections
     private readonly BatchObservableCollection<DateTimePoint> _downloadSpeedPoints = new();
@@ -75,9 +75,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
     // Latest-wins coalescing: only one UI post in-flight at a time per event type
     private NetworkStats? _pendingNetworkStats;
-    private int _networkUpdateQueued;
     private SystemStats? _pendingSystemStats;
-    private int _systemUpdateQueued;
 
     // Cached formatted values to avoid string allocation when value unchanged
     private long _lastDownloadBps = -1;
@@ -355,14 +353,17 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
             var rangeSeconds = GetTimeRangeSeconds(SelectedTimeRange);
             var (downloadPoints, uploadPoints) = await _chartDataManager.GetDisplayDataAsync(rangeSeconds);
 
-            _downloadSpeedPoints.ReplaceAll(downloadPoints);
-            _uploadSpeedPoints.ReplaceAll(uploadPoints);
+            if (_disposed || !_isViewActive || rangeSeconds != GetTimeRangeSeconds(SelectedTimeRange)) return;
+
+            var cutoff = DateTime.Now.AddSeconds(-rangeSeconds);
+            ChartCollectionHelper.ApplyHistorySnapshot(_downloadSpeedPoints, downloadPoints, cutoff);
+            ChartCollectionHelper.ApplyHistorySnapshot(_uploadSpeedPoints, uploadPoints, cutoff);
 
             UpdatePeakSpeeds();
 
             if (ChartXAxes.Length > 0 && downloadPoints.Count > 0)
             {
-                ChartXAxes[0].MinLimit = DateTime.Now.AddSeconds(-rangeSeconds).Ticks;
+                ChartXAxes[0].MinLimit = cutoff.Ticks;
                 ChartXAxes[0].MaxLimit = DateTime.Now.Ticks;
             }
         }
@@ -376,31 +377,25 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
     {
         if (_disposed) return;
 
-        Volatile.Write(ref _pendingNetworkStats, stats);
-        if (Interlocked.Exchange(ref _networkUpdateQueued, 1) == 1) return;
+        // Keep history current even while this page is hidden or the dispatcher is busy.
+        _chartDataManager.AddDataPoint(stats.Timestamp, stats.DownloadSpeedBps, stats.UploadSpeedBps);
+        if (!_isViewActive || Interlocked.Exchange(ref _pendingNetworkStats, stats) is not null) return;
 
         _dispatcher.Post(() =>
         {
-            if (_disposed) return;
-            var pending = _pendingNetworkStats;
-            Interlocked.Exchange(ref _networkUpdateQueued, 0);
-            if (pending != null) UpdateNetworkProperties(pending);
+            var pending = Interlocked.Exchange(ref _pendingNetworkStats, null);
+            if (!_disposed && pending != null) UpdateNetworkProperties(pending);
         }, UiDispatcherPriority.Background);
     }
 
     private void OnSystemStatsUpdated(object? sender, SystemStats stats)
     {
-        if (_disposed) return;
-
-        Volatile.Write(ref _pendingSystemStats, stats);
-        if (Interlocked.Exchange(ref _systemUpdateQueued, 1) == 1) return;
+        if (_disposed || !_isViewActive || Interlocked.Exchange(ref _pendingSystemStats, stats) is not null) return;
 
         _dispatcher.Post(() =>
         {
-            if (_disposed) return;
-            var pending = _pendingSystemStats;
-            Interlocked.Exchange(ref _systemUpdateQueued, 0);
-            if (pending != null) UpdateSystemProperties(pending);
+            var pending = Interlocked.Exchange(ref _pendingSystemStats, null);
+            if (!_disposed && pending != null) UpdateSystemProperties(pending);
         }, UiDispatcherPriority.Background);
     }
 
@@ -410,14 +405,10 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
     private void UpdateNetworkProperties(NetworkStats stats)
     {
-        var now = DateTime.Now;
-
-        // Always buffer data (needed for chart history even when not visible)
-        _chartDataManager.AddDataPoint(now, stats.DownloadSpeedBps, stats.UploadSpeedBps);
-
         // Skip UI-heavy updates when view is not active
         if (!_isViewActive) return;
 
+        var now = stats.Timestamp;
         // Update speed displays (only format when value changed)
         if (_lastDownloadBps != stats.DownloadSpeedBps)
         {
@@ -615,9 +606,10 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
     private void UpdateChart(DateTime now, long downloadBps, long uploadBps)
     {
-        // Add points to chart
-        AddChartPoint(_downloadSpeedPoints, now, downloadBps);
-        AddChartPoint(_uploadSpeedPoints, now, uploadBps);
+        ChartCollectionHelper.AppendLivePoint(_downloadSpeedPoints, now, downloadBps);
+        ChartCollectionHelper.AppendLivePoint(_uploadSpeedPoints, now, uploadBps);
+        ChartCollectionHelper.TrimToMaxCount(_downloadSpeedPoints, MaxHistoryPoints);
+        ChartCollectionHelper.TrimToMaxCount(_uploadSpeedPoints, MaxHistoryPoints);
 
         // Update time range on X-axis
         var rangeSeconds = GetTimeRangeSeconds(SelectedTimeRange);
@@ -1031,13 +1023,16 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
             await _dispatcher.InvokeAsync(() =>
             {
-                _downloadSpeedPoints.ReplaceAll(downloadPoints);
-                _uploadSpeedPoints.ReplaceAll(uploadPoints);
+                if (_disposed || rangeSeconds != GetTimeRangeSeconds(SelectedTimeRange)) return;
+
+                var cutoff = DateTime.Now.AddSeconds(-rangeSeconds);
+                ChartCollectionHelper.ApplyHistorySnapshot(_downloadSpeedPoints, downloadPoints, cutoff);
+                ChartCollectionHelper.ApplyHistorySnapshot(_uploadSpeedPoints, uploadPoints, cutoff);
                 UpdatePeakSpeeds();
 
                 if (ChartXAxes.Length > 0 && downloadPoints.Count > 0)
                 {
-                    ChartXAxes[0].MinLimit = DateTime.Now.AddSeconds(-rangeSeconds).Ticks;
+                    ChartXAxes[0].MinLimit = cutoff.Ticks;
                     ChartXAxes[0].MaxLimit = DateTime.Now.Ticks;
                 }
             });

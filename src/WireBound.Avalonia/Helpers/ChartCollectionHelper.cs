@@ -10,6 +10,28 @@ namespace WireBound.Avalonia.Helpers;
 /// </summary>
 public static class ChartCollectionHelper
 {
+    internal static void AppendLivePoint(BatchObservableCollection<DateTimePoint> points, DateTime timestamp, double value)
+    {
+        // A refresh can already include the sample waiting in the UI update queue.
+        if (points.Count == 0 || timestamp > points[^1].DateTime)
+            points.Add(new DateTimePoint(timestamp, value));
+    }
+
+    internal static void ApplyHistorySnapshot(
+        BatchObservableCollection<DateTimePoint> points, List<DateTimePoint> snapshot, DateTime cutoff)
+    {
+        // Samples appended while the snapshot was being downsampled belong after its final point.
+        var start = points.Count;
+        var lastSnapshotTime = snapshot.Count > 0 ? snapshot[^1].DateTime : DateTime.MinValue;
+        while (start > 0 && points[start - 1].DateTime > lastSnapshotTime && points[start - 1].DateTime >= cutoff)
+            start--;
+
+        for (var i = start; i < points.Count; i++)
+            snapshot.Add(points[i]);
+
+        points.ReplaceAll(snapshot);
+    }
+
     /// <summary>
     /// Efficiently removes excess items from the beginning of the collection, keeping only the
     /// most recent <paramref name="maxCount"/> items. Fires a single collection change notification.

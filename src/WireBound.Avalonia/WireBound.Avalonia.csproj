@@ -29,6 +29,11 @@
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
   </PropertyGroup>
 
+  <PropertyGroup Condition="$(RuntimeIdentifier.StartsWith('win-')) Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">
+    <!-- Keep quick JIT and avoid dynamic PGO bursts after the first minimize to tray. -->
+    <TieredPGO>false</TieredPGO>
+  </PropertyGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="WireBound.Tests" />
   </ItemGroup>

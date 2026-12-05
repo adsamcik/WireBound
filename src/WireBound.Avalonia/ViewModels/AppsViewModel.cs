@@ -198,7 +198,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         if (_processContext is not null) _processContext.Changed += OnProcessContextChanged;
         InitializeColumns(columnPreferences);
 
-        IsPageActive = IsProcessSurface(_navigationService.CurrentView);
+        IsPageActive = !_navigationService.IsWindowHidden && IsProcessSurface(_navigationService.CurrentView);
         _refreshTimer = _timeProvider.CreateTimer(
             static state => ((AppsViewModel)state!).OnRefreshTimerTick(),
             this,
@@ -206,6 +206,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
             Timeout.InfiniteTimeSpan);
 
         _navigationService.NavigationChanged += OnNavigationChanged;
+        _navigationService.WindowVisibilityChanged += OnWindowVisibilityChanged;
         InitializationTask = IsPageActive ? ActivateAsync() : Task.CompletedTask;
     }
 
@@ -219,11 +220,18 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         ToggleUpdatesPausedCommand.NotifyCanExecuteChanged();
         if (route == Routes.Apps) EnsureProcessSortVisible();
 
-        var shouldBeActive = IsProcessSurface(route);
+        if (!UpdatePageActivity() && IsPageActive && route == Routes.Apps)
+            RebuildVisibleItems(preserveSelectedPosition: true);
+    }
+
+    private void OnWindowVisibilityChanged() => UpdatePageActivity();
+
+    private bool UpdatePageActivity()
+    {
+        var shouldBeActive = !_navigationService.IsWindowHidden && IsProcessSurface(_navigationService.CurrentView);
         if (shouldBeActive == IsPageActive)
         {
-            if (route == Routes.Apps) RebuildVisibleItems(preserveSelectedPosition: true);
-            return;
+            return false;
         }
 
         IsPageActive = shouldBeActive;
@@ -235,6 +243,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
         {
             Deactivate();
         }
+        return true;
     }
 
     private Task ActivateAsync()
@@ -905,6 +914,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable, IAsyn
 
         _disposed = true;
         _navigationService.NavigationChanged -= OnNavigationChanged;
+        _navigationService.WindowVisibilityChanged -= OnWindowVisibilityChanged;
         if (_processContext is not null) _processContext.Changed -= OnProcessContextChanged;
         IsPageActive = false;
         Deactivate();

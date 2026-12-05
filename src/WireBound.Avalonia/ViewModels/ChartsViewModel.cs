@@ -129,9 +129,10 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
         _systemMonitorService = systemMonitorService;
         _systemSnapshotRepository = systemSnapshotRepository;
         _logger = logger;
-        _isViewActive = navigationService.CurrentView == Routes.Charts;
+        _isViewActive = !navigationService.IsWindowHidden && navigationService.CurrentView == Routes.Charts;
         networkMonitor.StatsUpdated += OnStatsUpdated;
         navigationService.NavigationChanged += OnNavigationChanged;
+        navigationService.WindowVisibilityChanged += OnWindowVisibilityChanged;
 
         _selectedTimeRange = TimeRangeOptions[1];
 
@@ -208,10 +209,12 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
         }
     }
 
+    private void OnWindowVisibilityChanged() => OnNavigationChanged(_navigationService.CurrentView);
+
     private void OnNavigationChanged(string route)
     {
         var wasActive = _isViewActive;
-        _isViewActive = route == Routes.Charts;
+        _isViewActive = !_navigationService.IsWindowHidden && route == Routes.Charts;
 
         if (_isViewActive && !wasActive)
         {
@@ -479,6 +482,7 @@ public sealed partial class ChartsViewModel : ObservableObject, IDisposable
 
         _networkMonitor.StatsUpdated -= OnStatsUpdated;
         _navigationService.NavigationChanged -= OnNavigationChanged;
+        _navigationService.WindowVisibilityChanged -= OnWindowVisibilityChanged;
         if (_systemMonitorService != null)
         {
             _systemMonitorService.StatsUpdated -= OnSystemStatsUpdated;

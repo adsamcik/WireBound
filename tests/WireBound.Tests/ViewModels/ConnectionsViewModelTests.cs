@@ -519,6 +519,45 @@ public class ConnectionsViewModelTests : IAsyncDisposable
     }
 
     [Test]
+    public async Task HidingWindow_StopsPeriodicConnectionRefreshUntilRestored()
+    {
+        var viewModel = CreateViewModel();
+        await viewModel.InitializationTask;
+        _processNetworkServiceMock.ClearReceivedCalls();
+
+        _navigationServiceMock.IsWindowHidden.Returns(true);
+        _navigationServiceMock.WindowVisibilityChanged += Raise.Event<Action>();
+        _fakeTimeProvider.Advance(TimeSpan.FromMinutes(1));
+        await _processNetworkServiceMock.DidNotReceive().GetConnectionStatsAsync();
+
+        _navigationServiceMock.IsWindowHidden.Returns(false);
+        _navigationServiceMock.WindowVisibilityChanged += Raise.Event<Action>();
+        await _processNetworkServiceMock.Received(1).GetConnectionStatsAsync();
+    }
+
+    [Test]
+    public async Task RestoringWindow_DoesNotApplyAResultRequestedBeforeItWasHidden()
+    {
+        var original = CreateConnectionStats(remotePort: 443);
+        var restored = CreateConnectionStats(remotePort: 8443);
+        var pending = new TaskCompletionSource<IReadOnlyList<ConnectionStats>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _processNetworkServiceMock.GetConnectionStatsAsync()
+            .Returns(pending.Task, Task.FromResult<IReadOnlyList<ConnectionStats>>([restored]));
+        var viewModel = CreateViewModel();
+
+        _navigationServiceMock.IsWindowHidden.Returns(true);
+        _navigationServiceMock.WindowVisibilityChanged += Raise.Event<Action>();
+        _navigationServiceMock.IsWindowHidden.Returns(false);
+        _navigationServiceMock.WindowVisibilityChanged += Raise.Event<Action>();
+
+        pending.SetResult([original]);
+        await viewModel.InitializationTask;
+
+        viewModel.Connections.Should().ContainSingle()
+            .Which.RemoteEndpoint.Should().EndWith(":8443");
+    }
+
+    [Test]
     public async Task Dispose_StopsRefreshTimer()
     {
         // Arrange

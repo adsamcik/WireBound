@@ -222,7 +222,9 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
     private readonly HashSet<string> _displayedKeys = new();
     private ITimer? _refreshTimer;
     private bool _disposed;
-    private bool _isViewActive;
+    private volatile bool _isViewActive;
+    private long _refreshSequence;
+    private long _lastAppliedRefresh;
 
     /// <summary>Completes when async initialization finishes. Exposed for testability.</summary>
     public Task InitializationTask { get; }
@@ -366,7 +368,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         _timeProvider = timeProvider ?? TimeProvider.System;
         _appTraffic = appTraffic;
         if (_appTraffic is not null) _appTraffic.ConnectionsChanged += OnAppFilterChanged;
-        _isViewActive = navigationService.CurrentView == Routes.Connections;
+        _isViewActive = !navigationService.IsWindowHidden && navigationService.CurrentView == Routes.Connections;
 
         IsPlatformSupported = _processNetworkService?.IsPlatformSupported ?? false;
         IsMonitoring = _processNetworkService?.IsRunning == true;
@@ -399,6 +401,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
 
         // Subscribe to navigation changes for timer management
         _navigationService.NavigationChanged += OnNavigationChanged;
+        _navigationService.WindowVisibilityChanged += OnWindowVisibilityChanged;
 
         InitializationTask = InitializeAsync();
     }
@@ -484,18 +487,21 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         }
     }
 
+    private void OnWindowVisibilityChanged() => OnNavigationChanged(_navigationService.CurrentView);
+
     private void OnNavigationChanged(string route)
     {
         var wasActive = _isViewActive;
-        _isViewActive = route == Routes.Connections;
+        _isViewActive = !_navigationService.IsWindowHidden && route == Routes.Connections;
 
         if (_isViewActive && !wasActive)
         {
-            _refreshTimer?.Change(TimeSpan.Zero, TimeSpan.FromMilliseconds(2000));
+            _refreshTimer?.Change(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
             _ = RefreshConnectionsAsync();
         }
         else if (!_isViewActive && wasActive)
         {
+            _lastAppliedRefresh = Interlocked.Increment(ref _refreshSequence);
             _refreshTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         }
     }
@@ -515,7 +521,7 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
         // Only start timer if view is currently active
         if (_isViewActive)
         {
-            _refreshTimer?.Change(TimeSpan.Zero, TimeSpan.FromMilliseconds(2000));
+            _refreshTimer?.Change(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
             await RefreshConnectionsAsync();
         }
     }
@@ -566,14 +572,15 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
 
     private async Task RefreshConnectionsAsync()
     {
-        if (_disposed) return;
+        var refresh = Interlocked.Increment(ref _refreshSequence);
+        if (_disposed || !_isViewActive) return;
         if (_processNetworkService == null) return;
 
         try
         {
             await _dispatcher.InvokeAsync(() =>
             {
-                HasError = false;
+                if (CanApplyRefresh(refresh)) HasError = false;
             });
 
             // Get connection stats from the service
@@ -581,6 +588,8 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
 
             await _dispatcher.InvokeAsync(() =>
             {
+                if (!CanApplyRefresh(refresh)) return;
+                _lastAppliedRefresh = refresh;
                 UpdateConnectionsList(stats);
                 IsLoading = false;
                 IsInitialLoading = false;
@@ -591,6 +600,8 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
             _logger?.LogError(ex, "Failed to refresh connections");
             await _dispatcher.InvokeAsync(() =>
             {
+                if (!CanApplyRefresh(refresh)) return;
+                _lastAppliedRefresh = refresh;
                 HasError = true;
                 ErrorMessage = $"Failed to refresh connections: {ex.Message}";
                 IsLoading = false;
@@ -598,6 +609,9 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
             });
         }
     }
+
+    private bool CanApplyRefresh(long refresh) =>
+        !_disposed && _isViewActive && refresh > _lastAppliedRefresh;
 
     private void UpdateConnectionsList(IReadOnlyList<ConnectionStats> stats)
     {
@@ -820,5 +834,6 @@ public sealed partial class ConnectionsViewModel : ObservableObject, IDisposable
 
         _elevationService.HelperConnectionStateChanged -= OnHelperConnectionStateChanged;
         _navigationService.NavigationChanged -= OnNavigationChanged;
+        _navigationService.WindowVisibilityChanged -= OnWindowVisibilityChanged;
     }
 }

@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using System.Collections.ObjectModel;
+using WireBound.Avalonia.Helpers;
 
 namespace WireBound.Avalonia.ViewModels;
 
@@ -24,9 +25,9 @@ public sealed partial class CpuCoreChartItem : ObservableObject
 
     public string AccessibilityName => $"CPU {Index} usage history";
 
-    public ObservableCollection<double> UsageHistory { get; } = [];
+    public BatchObservableCollection<double> UsageHistory { get; } = [];
 
-    public ObservableCollection<double> KernelHistory { get; } = [];
+    public BatchObservableCollection<double> KernelHistory { get; } = [];
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(UsageFormatted))]
@@ -56,6 +57,23 @@ public sealed partial class CpuCoreChartItem : ObservableObject
 
         TrimHistory(UsageHistory);
         TrimHistory(KernelHistory);
+    }
+
+    internal void ReplaceHistory(IEnumerable<(double Usage, double Kernel)> history)
+    {
+        var usage = new List<double>(MaxHistoryPoints);
+        var kernel = new List<double>(MaxHistoryPoints);
+        foreach (var sample in history)
+        {
+            var value = ClampPercent(sample.Usage);
+            usage.Add(value);
+            kernel.Add(Math.Min(value, ClampPercent(sample.Kernel)));
+        }
+
+        UsagePercent = usage[^1];
+        KernelPercent = kernel[^1];
+        UsageHistory.ReplaceAll(usage);
+        KernelHistory.ReplaceAll(kernel);
     }
 
     private static double ClampPercent(double value) =>

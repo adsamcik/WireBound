@@ -210,6 +210,32 @@ public class AppsViewModelTests : IAsyncDisposable
     }
 
     [Test]
+    [Arguments(Routes.Overview)]
+    [Arguments(Routes.Apps)]
+    public async Task HidingWindow_StopsProcessSamplingUntilTheSamePageReturns(string route)
+    {
+        var navigation = new NavigationService();
+        navigation.NavigateTo(route);
+        ConfigureCapture(CreateSnapshot(101, "first"));
+        var viewModel = new AppsViewModel(_dispatcher, _processUsageService, navigation, timeProvider: _timeProvider);
+        _createdViewModels.Add(viewModel);
+        await viewModel.InitializationTask;
+
+        navigation.SetWindowHidden(true);
+        _timeProvider.Advance(TimeSpan.FromMinutes(1));
+        viewModel.IsPageActive.Should().BeFalse();
+        viewModel.ProcessItems.Should().ContainSingle(item => item.ProcessId == 101);
+        await _processUsageService.Received(1).CaptureAsync(Arg.Any<CancellationToken>());
+
+        ConfigureCapture(CreateSnapshot(202, "resumed"));
+        navigation.SetWindowHidden(false);
+        await WaitUntilAsync(() => viewModel.ProcessItems.Any(item => item.ProcessId == 202));
+        navigation.CurrentView.Should().Be(route);
+        viewModel.IsPageActive.Should().BeTrue();
+        await _processUsageService.Received(2).CaptureAsync(Arg.Any<CancellationToken>());
+    }
+
+    [Test]
     public async Task NavigationAway_CancelsInFlightCapture_AndStopsPeriodicCapture()
     {
         // Arrange

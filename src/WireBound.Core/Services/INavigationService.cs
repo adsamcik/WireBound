@@ -11,6 +11,13 @@ public interface INavigationService
     /// </summary>
     string CurrentView { get; }
 
+    /// <summary>Whether the main window is hidden or minimized.</summary>
+    bool IsWindowHidden { get; }
+
+    event Action? WindowVisibilityChanged;
+
+    void SetWindowHidden(bool hidden);
+
     /// <summary>
     /// Event raised when navigation occurs.
     /// </summary>

@@ -189,6 +189,36 @@ public class OverviewViewModelTests : IAsyncDisposable
     }
 
     [Test]
+    public async Task RestoringWindow_FillsPerCoreHistoryWithSamplesFromTheTraySession()
+    {
+        var viewModel = CreateViewModel();
+        await viewModel.InitializationTask;
+
+        Publish(30, 8);
+        _navigationServiceMock.IsWindowHidden.Returns(true);
+        _navigationServiceMock.WindowVisibilityChanged += Raise.Event<Action>();
+        Publish(55, 17);
+        Publish(40, 10);
+        viewModel.CpuCoreCharts.Single().UsageHistory.Should().Equal(30);
+
+        _navigationServiceMock.IsWindowHidden.Returns(false);
+        _navigationServiceMock.WindowVisibilityChanged += Raise.Event<Action>();
+        Publish(20, 3);
+
+        var core = viewModel.CpuCoreCharts.Single();
+        core.UsageHistory.Should().Equal(30, 55, 40, 20);
+        core.KernelHistory.Should().Equal(8, 17, 10, 3);
+
+        void Publish(double usage, double kernel) =>
+            _systemMonitorMock.StatsUpdated += Raise.Event<EventHandler<SystemStats>>(this,
+                new SystemStats
+                {
+                    Cpu = new CpuStats { PerCoreUsagePercent = [usage], PerCoreKernelUsagePercent = [kernel] },
+                    Memory = new MemoryStats { TotalBytes = 100 }
+                });
+    }
+
+    [Test]
     public void ShowKernelTimings_WhenEnabled_HighlightsEveryCore()
     {
         _systemMonitorMock.GetCurrentStats().Returns(new SystemStats

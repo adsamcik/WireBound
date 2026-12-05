@@ -12,8 +12,18 @@ public sealed class NavigationService : INavigationService
     private const string LegacyInsightsRoute = "Insights";
 
     public string CurrentView { get; private set; } = Routes.Overview;
+    public bool IsWindowHidden { get; private set; }
 
     public event Action<string>? NavigationChanged;
+    public event Action? WindowVisibilityChanged;
+
+    public void SetWindowHidden(bool hidden)
+    {
+        if (IsWindowHidden == hidden) return;
+
+        IsWindowHidden = hidden;
+        WindowVisibilityChanged?.Invoke();
+    }
 
     public void NavigateTo(string viewName)
     {

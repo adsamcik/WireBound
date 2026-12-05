@@ -38,7 +38,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     private readonly ILogger<SystemViewModel>? _logger;
     private CancellationTokenSource? _historicalLoadCts;
     private bool _disposed;
-    private bool _isViewActive;
+    private volatile bool _isViewActive;
     private bool _isSystemWindowVisible = true;
     private const int MaxBufferedHistoryPoints = 3600;
     private int _liveWindowPointLimit = 60;
@@ -48,7 +48,6 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
 
     // Latest-wins coalescing: only one UI post in-flight at a time
     private SystemStats? _pendingSystemStats;
-    private int _systemUpdateQueued;
 
     // Cached formatted values
     private double _lastCpuPercent = -1;
@@ -282,7 +281,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
         _systemSnapshotRepository = systemSnapshotRepository;
         _systemHistory = systemHistory;
         _logger = logger;
-        _isViewActive = IsSystemSurface(navigationService.CurrentView);
+        _isViewActive = !navigationService.IsWindowHidden && IsSystemSurface(navigationService.CurrentView);
 
         // Initialize default dates for historical analysis
         CustomEndDate = DateTimeOffset.Now;
@@ -305,6 +304,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
 
         // Subscribe to navigation changes for view-aware updates
         _navigationService.NavigationChanged += OnNavigationChanged;
+        _navigationService.WindowVisibilityChanged += OnWindowVisibilityChanged;
         UpdateGpuPolling();
 
         // Get initial stats
@@ -330,10 +330,12 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
     /// </summary>
     internal Task? PendingLoadTask { get; private set; }
 
+    private void OnWindowVisibilityChanged() => OnNavigationChanged(_navigationService.CurrentView);
+
     private void OnNavigationChanged(string route)
     {
         var wasActive = _isViewActive;
-        _isViewActive = IsSystemSurface(route);
+        _isViewActive = !_navigationService.IsWindowHidden && IsSystemSurface(route);
         UpdateGpuPolling();
 
         if (_isViewActive && !wasActive)
@@ -419,6 +421,8 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
 
     private void OnStatsUpdated(object? sender, SystemStats e)
     {
+        if (_disposed) return;
+
         // Always buffer data regardless of view visibility
         _statsBuffer.Add((e.Timestamp, e.Cpu.UsagePercent, e.Memory.UsagePercent));
 
@@ -427,17 +431,15 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
         Volatile.Write(ref _pendingDiskFrame, diskFrame);
 
         // Skip UI updates when not visible
-        if (!_isViewActive) return;
-
-        Volatile.Write(ref _pendingSystemStats, e);
-        if (Interlocked.Exchange(ref _systemUpdateQueued, 1) == 1) return;
+        if (!_isViewActive || Interlocked.Exchange(ref _pendingSystemStats, e) is not null) return;
 
         _dispatcher.Post(() =>
         {
-            var pending = _pendingSystemStats;
-            Interlocked.Exchange(ref _systemUpdateQueued, 0);
-            if (pending != null) UpdateProperties(pending);
-            if (_isViewActive) UpdateDiskCharts();
+            var pending = Interlocked.Exchange(ref _pendingSystemStats, null);
+            if (_disposed || !_isViewActive || pending is null) return;
+
+            UpdateProperties(pending);
+            UpdateDiskCharts();
         }, UiDispatcherPriority.Background);
     }
 
@@ -866,6 +868,7 @@ public sealed partial class SystemViewModel : ObservableObject, IDisposable
         _historicalLoadCts?.Dispose();
         _systemMonitorService.StatsUpdated -= OnStatsUpdated;
         _navigationService.NavigationChanged -= OnNavigationChanged;
+        _navigationService.WindowVisibilityChanged -= OnWindowVisibilityChanged;
         _systemMonitorService.SetGpuPollingEnabled(false);
     }
 }

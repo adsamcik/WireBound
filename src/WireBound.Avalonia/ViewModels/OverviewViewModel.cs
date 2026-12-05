@@ -75,7 +75,12 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
     // Latest-wins coalescing: only one UI post in-flight at a time per event type
     private NetworkStats? _pendingNetworkStats;
-    private SystemStats? _pendingSystemStats;
+    private PendingSystemSample? _pendingSystemStats;
+    private readonly CircularBuffer<(long Sequence, CpuStats Stats)> _coreHistory = new(CpuCoreChartItem.MaxHistoryPoints);
+    private long _coreSampleSequence;
+    private long _lastPlottedCoreSample = -1;
+
+    private sealed record PendingSystemSample(SystemStats Stats, long Sequence);
 
     // Cached formatted values to avoid string allocation when value unchanged
     private long _lastDownloadBps = -1;
@@ -283,7 +288,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
         _systemSnapshotRepository = systemSnapshotRepository;
         _wiFiInfoService = wiFiInfoService;
         _logger = logger;
-        _isViewActive = navigationService.CurrentView == Routes.Overview;
+        _isViewActive = !navigationService.IsWindowHidden && navigationService.CurrentView == Routes.Overview;
 
         // Initialize chart axes
         ChartXAxes = ChartSeriesFactory.CreateTimeXAxes();
@@ -308,6 +313,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
         // Subscribe to navigation changes for view-aware updates
         _navigationService.NavigationChanged += OnNavigationChanged;
+        _navigationService.WindowVisibilityChanged += OnWindowVisibilityChanged;
 
         // Load adapters and restore saved selection
         LoadAdapters();
@@ -317,7 +323,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
         // Get initial system stats
         var initialSystemStats = _systemMonitor.GetCurrentStats();
-        UpdateSystemProperties(initialSystemStats);
+        UpdateSystemProperties(initialSystemStats, 0);
 
         // Subscribe to memory pressure messages
         WeakReferenceMessenger.Default.Register<MemoryPressureMessage>(this);
@@ -334,10 +340,12 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
     #region Event Handlers
 
+    private void OnWindowVisibilityChanged() => OnNavigationChanged(_navigationService.CurrentView);
+
     private void OnNavigationChanged(string route)
     {
         var wasActive = _isViewActive;
-        _isViewActive = route == Routes.Overview;
+        _isViewActive = !_navigationService.IsWindowHidden && route == Routes.Overview;
 
         if (_isViewActive && !wasActive)
         {
@@ -350,6 +358,9 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
     {
         try
         {
+            if (_disposed || !_isViewActive) return;
+
+            RestoreCpuCoreHistory();
             var rangeSeconds = GetTimeRangeSeconds(SelectedTimeRange);
             var (downloadPoints, uploadPoints) = await _chartDataManager.GetDisplayDataAsync(rangeSeconds);
 
@@ -390,12 +401,16 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
     private void OnSystemStatsUpdated(object? sender, SystemStats stats)
     {
-        if (_disposed || !_isViewActive || Interlocked.Exchange(ref _pendingSystemStats, stats) is not null) return;
+        if (_disposed) return;
+
+        var sequence = Interlocked.Increment(ref _coreSampleSequence);
+        _coreHistory.Add((sequence, stats.Cpu));
+        if (!_isViewActive || Interlocked.Exchange(ref _pendingSystemStats, new PendingSystemSample(stats, sequence)) is not null) return;
 
         _dispatcher.Post(() =>
         {
             var pending = Interlocked.Exchange(ref _pendingSystemStats, null);
-            if (!_disposed && pending != null) UpdateSystemProperties(pending);
+            if (!_disposed && pending != null) UpdateSystemProperties(pending.Stats, pending.Sequence);
         }, UiDispatcherPriority.Background);
     }
 
@@ -488,7 +503,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
         }
     }
 
-    private void UpdateSystemProperties(SystemStats stats)
+    private void UpdateSystemProperties(SystemStats stats, long sequence)
     {
         // Skip UI updates when view is not active
         if (!_isViewActive) return;
@@ -510,7 +525,11 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
             KernelUsageFormatted = $"{stats.Cpu.KernelUsagePercent:F0}% kernel";
         }
 
-        UpdateCpuCoreCharts(stats.Cpu);
+        if (sequence > _lastPlottedCoreSample)
+        {
+            _lastPlottedCoreSample = sequence;
+            UpdateCpuCoreCharts(stats.Cpu);
+        }
 
         // Update Memory properties
         MemoryPercent = stats.Memory.UsagePercent;
@@ -540,13 +559,49 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
     private void UpdateCpuCoreCharts(CpuStats cpu)
     {
+        if (!PrepareCpuCoreCharts(cpu)) return;
+
+        foreach (var core in CpuCoreCharts)
+        {
+            core.ShowKernelHighlight = ShowKernelTimings && IsKernelTimingAvailable;
+            core.AddSample(cpu.PerCoreUsagePercent[core.Index],
+                IsKernelTimingAvailable ? cpu.PerCoreKernelUsagePercent[core.Index] : 0);
+        }
+    }
+
+    private void RestoreCpuCoreHistory()
+    {
+        var history = _coreHistory.ToArray();
+        if (history.Length == 0) return;
+
+        var latest = history[^1];
+        _lastPlottedCoreSample = latest.Sequence;
+        if (!PrepareCpuCoreCharts(latest.Stats)) return;
+
+        // Core indices can change when CPUs are added or removed.
+        var start = history.Length - 1;
+        while (start > 0 && history[start - 1].Stats.PerCoreUsagePercent.Length == CpuCoreCharts.Count)
+            start--;
+
+        foreach (var core in CpuCoreCharts)
+        {
+            core.ShowKernelHighlight = ShowKernelTimings && IsKernelTimingAvailable;
+            core.ReplaceHistory(history.Skip(start).Select(sample =>
+                (sample.Stats.PerCoreUsagePercent[core.Index],
+                    core.Index < sample.Stats.PerCoreKernelUsagePercent.Length
+                        ? sample.Stats.PerCoreKernelUsagePercent[core.Index] : 0)));
+        }
+    }
+
+    private bool PrepareCpuCoreCharts(CpuStats cpu)
+    {
         var coreUsage = cpu.PerCoreUsagePercent;
         if (coreUsage.Length == 0)
         {
             CpuCoreCharts.Clear();
             HasCpuCoreCharts = false;
             IsKernelTimingAvailable = false;
-            return;
+            return false;
         }
 
         if (CpuCoreCharts.Count != coreUsage.Length)
@@ -558,16 +613,9 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
             }
         }
 
-        var kernelUsage = cpu.PerCoreKernelUsagePercent;
-        IsKernelTimingAvailable = kernelUsage.Length == coreUsage.Length;
+        IsKernelTimingAvailable = cpu.PerCoreKernelUsagePercent.Length == coreUsage.Length;
         HasCpuCoreCharts = true;
-
-        for (var i = 0; i < coreUsage.Length; i++)
-        {
-            var core = CpuCoreCharts[i];
-            core.ShowKernelHighlight = ShowKernelTimings && IsKernelTimingAvailable;
-            core.AddSample(coreUsage[i], IsKernelTimingAvailable ? kernelUsage[i] : 0);
-        }
+        return true;
     }
 
     private static readonly string[] TrendDirectionNames =
@@ -1074,6 +1122,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
         _networkMonitor.StatsUpdated -= OnNetworkStatsUpdated;
         _systemMonitor.StatsUpdated -= OnSystemStatsUpdated;
         _navigationService.NavigationChanged -= OnNavigationChanged;
+        _navigationService.WindowVisibilityChanged -= OnWindowVisibilityChanged;
         _notificationCts?.Cancel();
         _notificationCts?.Dispose();
         WeakReferenceMessenger.Default.Unregister<MemoryPressureMessage>(this);

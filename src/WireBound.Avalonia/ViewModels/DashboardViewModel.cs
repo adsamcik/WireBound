@@ -4,6 +4,8 @@ using System.ComponentModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using LiveChartsCore;
+using LiveChartsCore.Measure;
+using LiveChartsCore.SkiaSharpView;
 using WireBound.Core;
 using WireBound.Core.Services;
 
@@ -128,14 +130,42 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         _ => "Network consumers"
     };
 
-    public IEnumerable<ISeries> NetworkSeries => SelectedSignal switch
+    public IEnumerable<ISeries> ActivitySeries => SelectedResource switch
+    {
+        DashboardResource.Cpu => System.CpuSeries,
+        DashboardResource.Memory => System.MemorySeries,
+        DashboardResource.Disk => DiskSeries,
+        _ => NetworkSeries
+    };
+
+    public Axis[] ActivityXAxes => SelectedResource switch
+    {
+        DashboardResource.Cpu => System.CpuXAxes,
+        DashboardResource.Memory => System.MemoryXAxes,
+        DashboardResource.Disk => System.DiskXAxes,
+        _ => Network.ChartXAxes
+    };
+
+    public Axis[] ActivityYAxes => SelectedResource switch
+    {
+        DashboardResource.Cpu => System.CpuYAxes,
+        DashboardResource.Memory => System.MemoryYAxes,
+        DashboardResource.Disk => System.DiskYAxes,
+        _ => Network.ChartYAxes
+    };
+
+    public LegendPosition ActivityLegend => HasSignalChoices ? LegendPosition.Bottom : LegendPosition.Hidden;
+    public string ActivityChartName => $"{FocusTitle} chart";
+    public IEnumerable<CpuCoreChartItem>? VisibleCpuCoreCharts => IsCpuFocus ? Network.CpuCoreCharts : null;
+
+    private IEnumerable<ISeries> NetworkSeries => SelectedSignal switch
     {
         "Download" => Network.ChartSeries.Where(series => series.Name == "Download"),
         "Upload" => Network.ChartSeries.Where(series => series.Name == "Upload"),
         _ => Network.ChartSeries
     };
 
-    public IEnumerable<ISeries> DiskSeries => SelectedSignal switch
+    private IEnumerable<ISeries> DiskSeries => SelectedSignal switch
     {
         "Read" => System.DiskSeries.Where(series => series.Name == "Read"),
         "Write" => System.DiskSeries.Where(series => series.Name == "Write"),
@@ -183,8 +213,7 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedSignalChanged(string value)
     {
-        OnPropertyChanged(nameof(NetworkSeries));
-        OnPropertyChanged(nameof(DiskSeries));
+        OnPropertyChanged(nameof(ActivitySeries));
         ApplyProcessSort();
     }
 
@@ -254,8 +283,12 @@ public sealed partial class DashboardViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(FocusTitle));
         OnPropertyChanged(nameof(FocusSubtitle));
         OnPropertyChanged(nameof(ContributorsTitle));
-        OnPropertyChanged(nameof(NetworkSeries));
-        OnPropertyChanged(nameof(DiskSeries));
+        OnPropertyChanged(nameof(ActivitySeries));
+        OnPropertyChanged(nameof(ActivityXAxes));
+        OnPropertyChanged(nameof(ActivityYAxes));
+        OnPropertyChanged(nameof(ActivityLegend));
+        OnPropertyChanged(nameof(ActivityChartName));
+        OnPropertyChanged(nameof(VisibleCpuCoreCharts));
     }
 
     public void Dispose()

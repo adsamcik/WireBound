@@ -350,36 +350,12 @@
                             Background="{StaticResource SurfaceVariantBrush}"
                             CornerRadius="20"
                             Padding="8,14,8,4">
-                    <Grid>
-                        <lvc:CartesianChart IsVisible="{Binding IsNetworkFocus}"
-                                            Series="{Binding NetworkSeries}"
-                                            XAxes="{Binding Network.ChartXAxes}"
-                                            YAxes="{Binding Network.ChartYAxes}"
-                                            LegendPosition="Bottom"
+                        <lvc:CartesianChart Series="{Binding ActivitySeries}"
+                                            XAxes="{Binding ActivityXAxes}"
+                                            YAxes="{Binding ActivityYAxes}"
+                                            LegendPosition="{Binding ActivityLegend}"
                                             AnimationsSpeed="0:0:0.15"
-                                            AutomationProperties.Name="Network activity chart" />
-                        <lvc:CartesianChart IsVisible="{Binding IsCpuFocus}"
-                                            Series="{Binding System.CpuSeries}"
-                                            XAxes="{Binding System.CpuXAxes}"
-                                            YAxes="{Binding System.CpuYAxes}"
-                                            LegendPosition="Hidden"
-                                            AnimationsSpeed="0:0:0.15"
-                                            AutomationProperties.Name="CPU activity chart" />
-                        <lvc:CartesianChart IsVisible="{Binding IsMemoryFocus}"
-                                            Series="{Binding System.MemorySeries}"
-                                            XAxes="{Binding System.MemoryXAxes}"
-                                            YAxes="{Binding System.MemoryYAxes}"
-                                            LegendPosition="Hidden"
-                                            AnimationsSpeed="0:0:0.15"
-                                            AutomationProperties.Name="Memory activity chart" />
-                        <lvc:CartesianChart IsVisible="{Binding IsDiskFocus}"
-                                            Series="{Binding DiskSeries}"
-                                            XAxes="{Binding System.DiskXAxes}"
-                                            YAxes="{Binding System.DiskYAxes}"
-                                            LegendPosition="Bottom"
-                                            AnimationsSpeed="0:0:0.15"
-                                            AutomationProperties.Name="Disk activity chart" />
-                    </Grid>
+                                            AutomationProperties.Name="{Binding ActivityChartName}" />
                     </Border>
 
                 </Grid>
@@ -545,7 +521,7 @@
                     </ToggleButton>
                 </Grid>
 
-                <ItemsControl Grid.Row="1" ItemsSource="{Binding Network.CpuCoreCharts}">
+                <ItemsControl Grid.Row="1" ItemsSource="{Binding VisibleCpuCoreCharts}">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate>
                             <WrapPanel Orientation="Horizontal" />

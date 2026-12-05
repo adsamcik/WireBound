@@ -60,11 +60,9 @@ public partial class App : Application
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             // Create main window with navigation
-            var mainViewModel = _serviceProvider!.GetRequiredService<MainViewModel>();
-            var mainWindow = new MainWindow
-            {
-                DataContext = mainViewModel
-            };
+            var mainWindow = new MainWindow();
+            mainWindow.TrackVisibility(_serviceProvider!.GetRequiredService<INavigationService>());
+            mainWindow.DataContext = _serviceProvider.GetRequiredService<MainViewModel>();
             desktop.MainWindow = mainWindow;
 
             desktop.ShutdownRequested += OnShutdownRequested;

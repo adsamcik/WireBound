@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -23,9 +24,13 @@ internal static class WindowsProcessMemorySnapshot
         for (var attempt = 0; attempt < 5 && capacity <= 64 * 1024 * 1024; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var buffer = Marshal.AllocHGlobal(capacity);
+            // Write directly to reusable storage to avoid copying a large native
+            // snapshot into a second, freshly allocated managed array every time.
+            var bytes = ArrayPool<byte>.Shared.Rent(capacity);
+            var pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned);
             try
             {
+                var buffer = pinned.AddrOfPinnedObject();
                 var status = NtQuerySystemInformation(5, buffer, capacity, out var required);
                 if (status == unchecked((int)0xC0000004) || status == unchecked((int)0xC0000023))
                 {
@@ -35,11 +40,13 @@ internal static class WindowsProcessMemorySnapshot
                 }
                 if (status < 0 || required <= 0 || required > capacity) return null;
                 cancellationToken.ThrowIfCancellationRequested();
-                var bytes = new byte[required];
-                Marshal.Copy(buffer, bytes, 0, required);
-                return Parse(bytes, (ulong)(nuint)buffer, IntPtr.Size, includePrivate);
+                return Parse(bytes.AsSpan(0, required), (ulong)(nuint)buffer, IntPtr.Size, includePrivate);
             }
-            finally { Marshal.FreeHGlobal(buffer); }
+            finally
+            {
+                pinned.Free();
+                ArrayPool<byte>.Shared.Return(bytes);
+            }
         }
         return null;
     }
@@ -74,13 +81,17 @@ internal static class WindowsProcessMemorySnapshot
             catch (ArgumentOutOfRangeException) { return null; }
             var nameLength = BinaryPrimitives.ReadUInt16LittleEndian(entry[56..]);
             var namePointer = ReadPointer(entry[namePointerOffset..], pointerSize);
-            var name = pid == 4 ? "System" : $"Process {pid}";
+            string name;
             if (nameLength > 0)
             {
                 if (nameLength % 2 != 0 || nameLength > data.Length || namePointer < bufferAddress
                     || namePointer - bufferAddress > (ulong)(data.Length - nameLength)) return null;
                 name = Encoding.Unicode.GetString(data.Slice((int)(namePointer - bufferAddress), nameLength));
                 if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
+            }
+            else
+            {
+                name = pid == 4 ? "System" : $"Process {pid}";
             }
             if (pid != 0)
             {

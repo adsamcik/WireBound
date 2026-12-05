@@ -16,6 +16,9 @@ namespace WireBound.Platform.Windows.Services;
 public sealed class WindowsProcessResourceProvider : IProcessResourceProvider
 {
     private readonly WindowsProgramCatalog _programs = new();
+    private volatile Dictionary<int, ProcessPath> _livePaths = [];
+
+    private readonly record struct ProcessPath(long StartMarker, string Path);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MemoryCounters
@@ -86,12 +89,30 @@ public sealed class WindowsProcessResourceProvider : IProcessResourceProvider
     public Task<IReadOnlyList<ProcessResourceData>> GetProcessResourceDataAsync(
         CancellationToken cancellationToken = default, bool includePrivateWorkingSet = false)
     {
-        var samples = CaptureResources(cancellationToken, includePrivateWorkingSet);
+        var samples = CaptureResources(cancellationToken, includePrivateWorkingSet, _livePaths);
         var imagePaths = WindowsProcessImagePath.Capture(samples, cancellationToken);
-        return Task.FromResult(WindowsServiceHostSnapshot.Enrich(samples, cancellationToken, imagePaths, _programs));
+        var enriched = WindowsServiceHostSnapshot.Enrich(samples, cancellationToken, imagePaths, _programs);
+
+        // Keep only paths reported for live generations in a completed capture.
+        // An unavailable path can become readable later, so retry misses.
+        var livePaths = new Dictionary<int, ProcessPath>(enriched.Count);
+        foreach (var sample in enriched)
+        {
+            if (sample.StartMarker != 0 && sample.ExecutablePath.Length > 0)
+                livePaths[sample.ProcessId] = new ProcessPath(sample.StartMarker, sample.ExecutablePath);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        _livePaths = livePaths;
+        return Task.FromResult(enriched);
     }
 
-    private static IReadOnlyList<ProcessResourceData> CaptureResources(CancellationToken cancellationToken, bool includePrivateWorkingSet)
+    private static string GetExecutablePath(int processId, long startMarker, Dictionary<int, ProcessPath> livePaths) =>
+        livePaths.TryGetValue(processId, out var cached) && cached.StartMarker == startMarker
+            ? cached.Path
+            : ReadExecutablePath(processId, startMarker);
+
+    private static IReadOnlyList<ProcessResourceData> CaptureResources(
+        CancellationToken cancellationToken, bool includePrivateWorkingSet, Dictionary<int, ProcessPath> livePaths)
     {
         var results = new List<ProcessResourceData>();
 
@@ -101,7 +122,7 @@ public sealed class WindowsProcessResourceProvider : IProcessResourceProvider
             foreach (var sample in snapshot)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var path = ReadExecutablePath(sample.ProcessId, sample.StartMarker);
+                var path = GetExecutablePath(sample.ProcessId, sample.StartMarker, livePaths);
                 results.Add(new ProcessResourceData
                 {
                     ProcessId = sample.ProcessId,
@@ -145,7 +166,7 @@ public sealed class WindowsProcessResourceProvider : IProcessResourceProvider
                 }
                 try
                 {
-                    exePath = ReadExecutablePath(process.Id, startMarker);
+                    exePath = GetExecutablePath(process.Id, startMarker, livePaths);
                 }
                 catch
                 {

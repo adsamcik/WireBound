@@ -315,8 +315,7 @@ public partial class App : Application
         // Register Database
         services.AddDbContext<WireBoundDbContext>();
 
-        // Register cross-platform network monitoring service
-        // Uses System.Net.NetworkInformation which works on Windows and Linux
+        // Share network aggregation across the platform-specific and managed counter paths.
         services.AddSingleton<INetworkMonitorService, CrossPlatformNetworkMonitorService>();
 
         // Register data persistence with segregated interfaces for ISP compliance

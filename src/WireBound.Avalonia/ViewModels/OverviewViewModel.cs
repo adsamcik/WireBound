@@ -42,6 +42,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
     private readonly ILogger<OverviewViewModel>? _logger;
     private bool _disposed;
     private volatile bool _isViewActive;
+    private bool _refreshingAdapterChoices;
 
     // Chart data collections
     private readonly BatchObservableCollection<DateTimePoint> _downloadSpeedPoints = new();
@@ -307,6 +308,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
         // Subscribe to network stats updates
         _networkMonitor.StatsUpdated += OnNetworkStatsUpdated;
+        _networkMonitor.AdaptersChanged += OnAdaptersChanged;
 
         // Subscribe to system stats updates
         _systemMonitor.StatsUpdated += OnSystemStatsUpdated;
@@ -475,10 +477,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
         if (SelectedAdapter?.IsAuto == true)
         {
             // Update Auto display name with resolved adapter
-            if (!string.IsNullOrEmpty(stats.ResolvedPrimaryAdapterName))
-            {
-                SelectedAdapter.UpdateAutoResolvedName(stats.ResolvedPrimaryAdapterName);
-            }
+            SelectedAdapter.UpdateAutoResolvedName(stats.ResolvedPrimaryAdapterName);
 
             // Detect adapter switch and show notification
             if (!string.IsNullOrEmpty(stats.ResolvedPrimaryAdapterId) &&
@@ -808,6 +807,8 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
 
     partial void OnSelectedAdapterChanged(AdapterDisplayItem? value)
     {
+        if (_refreshingAdapterChoices) return;
+
         if (value != null)
         {
             _networkMonitor.SetAdapter(value.Id);
@@ -821,6 +822,35 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
     #endregion
 
     #region Adapter Management
+
+    private void OnAdaptersChanged(object? sender, EventArgs e)
+    {
+        _dispatcher.Post(() =>
+        {
+            if (_disposed) return;
+            var previous = SelectedAdapter;
+            _refreshingAdapterChoices = true;
+            try
+            {
+                LoadAdapters();
+                var match = previous is null ? null : Adapters.FirstOrDefault(adapter => adapter.Id == previous.Id);
+                if (previous is not null && match is null)
+                {
+                    if (!previous.DisplayName.EndsWith(" (disconnected)", StringComparison.Ordinal))
+                        previous.DisplayName = $"{previous.Adapter.DisplayName} (disconnected)";
+                    Adapters.Add(previous);
+                    match = previous;
+                }
+                SelectedAdapter = match ?? Adapters[0];
+                if (SelectedAdapter.IsAuto)
+                    SelectedAdapter.UpdateAutoResolvedName(_networkMonitor.GetCurrentStats().ResolvedPrimaryAdapterName);
+            }
+            finally
+            {
+                _refreshingAdapterChoices = false;
+            }
+        }, UiDispatcherPriority.Background);
+    }
 
     private void LoadAdapters()
     {
@@ -860,8 +890,13 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
         try
         {
             var settings = await _dataPersistence.GetSettingsAsync();
-            SelectedAdapter = Adapters.FirstOrDefault(a => a.Id == settings.SelectedAdapterId)
-                              ?? Adapters.FirstOrDefault();
+            var selected = Adapters.FirstOrDefault(a => a.Id == settings.SelectedAdapterId);
+            if (selected is null && !string.IsNullOrEmpty(settings.SelectedAdapterId))
+            {
+                selected = new AdapterDisplayItem(NetworkAdapter.CreateDisconnected(settings.SelectedAdapterId));
+                Adapters.Add(selected);
+            }
+            SelectedAdapter = selected ?? Adapters.FirstOrDefault();
         }
         catch
         {
@@ -1120,6 +1155,7 @@ public sealed partial class OverviewViewModel : ObservableObject, IRecipient<Mem
         if (_disposed) return;
         _disposed = true;
         _networkMonitor.StatsUpdated -= OnNetworkStatsUpdated;
+        _networkMonitor.AdaptersChanged -= OnAdaptersChanged;
         _systemMonitor.StatsUpdated -= OnSystemStatsUpdated;
         _navigationService.NavigationChanged -= OnNavigationChanged;
         _navigationService.WindowVisibilityChanged -= OnWindowVisibilityChanged;

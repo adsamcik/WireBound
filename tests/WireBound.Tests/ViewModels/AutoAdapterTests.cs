@@ -573,20 +573,29 @@ public class AutoAdapterTests : IAsyncDisposable
     }
 
     [Test]
-    public async Task RestoreSelectedAdapter_WithNonExistentAdapter_FallsBackToFirst()
+    public async Task RestoreSelectedAdapter_KeepsSavedSelectionUntilTheAdapterReconnects()
     {
         var adapters = new List<NetworkAdapter>
         {
             new() { Id = "eth0", Name = "Ethernet", IsActive = true }
         };
         _networkMonitor.GetAdapters(Arg.Any<bool>()).Returns(adapters);
-        _persistence.GetSettingsAsync().Returns(new AppSettings { SelectedAdapterId = "nonexistent" });
+        const string savedId = "eth1";
+        _persistence.GetSettingsAsync().Returns(new AppSettings { SelectedAdapterId = savedId });
 
         var vm = CreateViewModel();
         await vm.InitializationTask;
 
-        // Falls back to first item (Auto)
-        vm.SelectedAdapter?.IsAuto.Should().BeTrue();
+        vm.SelectedAdapter?.Id.Should().Be(savedId);
+        vm.SelectedAdapter?.IsActive.Should().BeFalse();
+        _networkMonitor.Received().SetAdapter(savedId);
+
+        adapters.Add(new NetworkAdapter { Id = savedId, Name = "USB Ethernet", IsActive = true });
+        _networkMonitor.AdaptersChanged += Raise.Event<EventHandler>(this, EventArgs.Empty);
+
+        vm.SelectedAdapter?.Id.Should().Be(savedId);
+        vm.SelectedAdapter?.Name.Should().Be("USB Ethernet");
+        vm.SelectedAdapter?.IsActive.Should().BeTrue();
     }
 
     #endregion

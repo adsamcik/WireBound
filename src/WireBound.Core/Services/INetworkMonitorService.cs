@@ -22,6 +22,9 @@ public interface INetworkMonitorService
     /// </summary>
     event EventHandler<NetworkStats>? StatsUpdated;
 
+    /// <summary>Raised after the set or details of available adapters change.</summary>
+    event EventHandler? AdaptersChanged;
+
     /// <summary>
     /// Get network adapters. By default returns only physical adapters (simple mode).
     /// </summary>
@@ -62,7 +65,7 @@ public interface INetworkMonitorService
     bool IsUsingIpHelperApi { get; }
 
     /// <summary>
-    /// Enable or disable IP Helper API mode (Windows-specific)
+    /// Legacy preference from older profiles. Windows automatically uses IP Helper when available.
     /// </summary>
     void SetUseIpHelperApi(bool useIpHelper);
 

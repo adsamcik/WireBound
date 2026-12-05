@@ -27,6 +27,7 @@ public sealed class StubPlatformServices : IPlatformServices
         services.AddSingleton<IDiskInfoProvider, StubDiskInfoProvider>();
         services.AddSingleton<IGpuInfoProvider, StubGpuInfoProvider>();
         services.AddSingleton<INetworkCostProvider, StubNetworkCostProvider>();
+        services.AddSingleton<INetworkInterfaceTableProvider, StubNetworkInterfaceTableProvider>();
         services.AddSingleton<IProcessResourceProvider, StubProcessResourceProvider>();
         services.AddSingleton<IWorkloadHostProvider, StubWorkloadHostProvider>();
         services.AddSingleton<IAppMetadataProvider, StubAppMetadataProvider>();

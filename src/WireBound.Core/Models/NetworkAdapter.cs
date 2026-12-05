@@ -5,6 +5,13 @@ namespace WireBound.Core.Models;
 /// </summary>
 public class NetworkAdapter
 {
+    public static NetworkAdapter CreateDisconnected(string id) => new()
+    {
+        Id = id,
+        Name = "Saved adapter",
+        DisplayName = "Saved adapter (disconnected)"
+    };
+
     public string Id { get; set; } = string.Empty;
 
     /// <summary>

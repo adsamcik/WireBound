@@ -93,21 +93,6 @@
                         </Grid>
                     </Border>
                     
-                    <!-- Use IP Helper API -->
-                    <Border Background="{StaticResource BorderSubtleBrush}" CornerRadius="12" Padding="16">
-                        <Grid ColumnDefinitions="*, Auto">
-                            <StackPanel Spacing="4">
-                                <TextBlock Text="Use IP Helper API" Classes="CardTitle" />
-                                <TextBlock Text="More accurate readings but may require elevated helper" Classes="Caption" />
-                            </StackPanel>
-                            <ToggleSwitch Grid.Column="1"
-                                          IsChecked="{Binding UseIpHelperApi}"
-                                          VerticalAlignment="Center"
-                                          AutomationProperties.Name="Use IP Helper API"
-                                          AutomationProperties.HelpText="Enable more accurate network readings, may require elevated helper" />
-                        </Grid>
-                    </Border>
-                    
                     <!-- Per-App Tracking -->
                     <Border Background="{StaticResource BorderSubtleBrush}" CornerRadius="12" Padding="16">
                         <Grid ColumnDefinitions="*, Auto">

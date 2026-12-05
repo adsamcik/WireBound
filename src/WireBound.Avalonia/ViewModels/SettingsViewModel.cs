@@ -32,6 +32,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _autoSaveCts;
     private CancellationTokenSource? _downloadCts;
     private bool _isLoading = true;
+    private bool _refreshingAdapterChoices;
     private const int AutoSaveDelayMs = 500;
 
     // Tracks the OS startup state we last applied, so SaveAsync only re-invokes the
@@ -293,7 +294,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public List<int> PollingIntervals { get; } = [250, 500, 1000, 2000, 5000];
 
-    partial void OnSelectedAdapterChanged(NetworkAdapter? value) => ScheduleAutoSave();
+    partial void OnSelectedAdapterChanged(NetworkAdapter? value)
+    {
+        if (!_refreshingAdapterChoices) ScheduleAutoSave();
+    }
 
     partial void OnPollingIntervalMsChanged(int value)
     {
@@ -359,7 +363,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsTrayTrafficMode));
         ScheduleAutoSave();
     }
-    partial void OnSelectedTrayAdapterChanged(NetworkAdapter? value) => ScheduleAutoSave();
+    partial void OnSelectedTrayAdapterChanged(NetworkAdapter? value)
+    {
+        if (!_refreshingAdapterChoices) ScheduleAutoSave();
+    }
     partial void OnStartMinimizedChanged(bool value) => ScheduleAutoSave();
     partial void OnSelectedSpeedUnitChanged(SpeedUnit value) => ScheduleAutoSave();
 
@@ -568,8 +575,66 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _dispatcher = dispatcher;
 
         _elevationService.HelperConnectionStateChanged += OnHelperConnectionStateChanged;
+        _networkMonitor.AdaptersChanged += OnAdaptersChanged;
 
         InitializationTask = LoadSettingsAsync();
+    }
+
+    private void OnAdaptersChanged(object? sender, EventArgs e)
+    {
+        if (_dispatcher is null) UpdateAdapterChoices();
+        else _dispatcher.Post(UpdateAdapterChoices, UiDispatcherPriority.Background);
+    }
+
+    private void UpdateAdapterChoices()
+    {
+        if (_disposed) return;
+
+        var available = _networkMonitor.GetAdapters();
+        var previousMonitor = SelectedAdapter;
+        var previousTray = SelectedTrayAdapter;
+        _refreshingAdapterChoices = true;
+        try
+        {
+            RefreshAdapterChoices(Adapters, available, previousMonitor);
+            RefreshAdapterChoices(TrayAdapterOptions, available, previousTray);
+            SelectedAdapter = Adapters.FirstOrDefault(adapter => adapter.Id == previousMonitor?.Id) ?? Adapters.FirstOrDefault();
+            SelectedTrayAdapter = TrayAdapterOptions.FirstOrDefault(adapter => adapter.Id == previousTray?.Id) ?? TrayAdapterOptions.FirstOrDefault();
+        }
+        finally
+        {
+            _refreshingAdapterChoices = false;
+        }
+    }
+
+    private static void RefreshAdapterChoices(ObservableCollection<NetworkAdapter> choices,
+        IReadOnlyList<NetworkAdapter> available, NetworkAdapter? selected)
+    {
+        // The first row is the list's Auto/Follow choice. Keep a pinned adapter
+        // selected through a disconnect and use fresh metadata on reconnect.
+        for (var index = choices.Count - 1; index > 0; index--)
+        {
+            var old = choices[index];
+            var fresh = available.FirstOrDefault(adapter => adapter.Id == old.Id);
+            if (fresh is null && old.Id != selected?.Id)
+                choices.RemoveAt(index);
+            else if (fresh is not null && !ReferenceEquals(old, fresh))
+                choices[index] = fresh;
+        }
+
+        foreach (var adapter in available)
+            if (!choices.Any(choice => choice.Id == adapter.Id)) choices.Add(adapter);
+    }
+
+    private static NetworkAdapter? RestoreAdapterChoice(ObservableCollection<NetworkAdapter> choices, string adapterId)
+    {
+        var selected = choices.FirstOrDefault(adapter => adapter.Id == adapterId);
+        if (selected is null && !string.IsNullOrEmpty(adapterId))
+        {
+            selected = NetworkAdapter.CreateDisconnected(adapterId);
+            choices.Add(selected);
+        }
+        return selected ?? choices.FirstOrDefault();
     }
 
     private async Task LoadSettingsAsync()
@@ -620,8 +685,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             IsPerAppTrackingEnabled = settings.IsPerAppTrackingEnabled;
             MinimizeToTray = settings.MinimizeToTray;
             SelectedTrayIconMode = settings.TrayIconMode;
-            SelectedTrayAdapter = TrayAdapterOptions.FirstOrDefault(a => a.Id == settings.TrayTrafficAdapterId)
-                                  ?? TrayAdapterOptions.FirstOrDefault();
+            SelectedTrayAdapter = RestoreAdapterChoice(TrayAdapterOptions, settings.TrayTrafficAdapterId);
             StartMinimized = settings.StartMinimized;
             SelectedSpeedUnit = settings.SpeedUnit;
 
@@ -682,9 +746,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             // Apply speed unit setting globally
             WireBound.Core.Helpers.ByteFormatter.UseSpeedInBits = settings.SpeedUnit == SpeedUnit.BitsPerSecond;
 
-            // Find matching adapter, fall back to first if saved adapter no longer exists
-            SelectedAdapter = Adapters.FirstOrDefault(a => a.Id == settings.SelectedAdapterId)
-                              ?? Adapters.FirstOrDefault();
+            SelectedAdapter = RestoreAdapterChoice(Adapters, settings.SelectedAdapterId);
 
             // Check elevation status using the platform service
             // IsElevated reflects whether the helper is connected (NOT whether the main app is elevated)
@@ -1291,5 +1353,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _downloadCts = null;
 
         _elevationService.HelperConnectionStateChanged -= OnHelperConnectionStateChanged;
+        _networkMonitor.AdaptersChanged -= OnAdaptersChanged;
     }
 }

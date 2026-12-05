@@ -4,11 +4,12 @@ using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using WireBound.Core.Models;
 using WireBound.Core.Services;
+using WireBound.Platform.Abstract.Services;
 
 namespace WireBound.Avalonia.Services;
 
 /// <summary>
-/// Cross-platform network monitoring service using System.Net.NetworkInformation
+/// Monitors network traffic using the platform's bulk counters when available.
 /// </summary>
 public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
 {
@@ -17,67 +18,92 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
     private readonly ILogger<CrossPlatformNetworkMonitorService> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly long _startTimestamp;
+    private readonly INetworkInterfaceTableProvider? _interfaceTable;
+    private readonly Func<NetworkInterface[]> _enumerateAdapters;
+    private readonly Dictionary<Guid, NetworkInterfaceCounters> _interfaceCounters = new();
+    private readonly List<(AdapterState State, NetworkInterfaceCounters? Counters)> _readings = [];
+    private const long TopologyRetryMs = 5_000;
+    private long _topologyVersion;
+    private long _lastTopologyRefreshMs;
+    private bool _refreshTopologyOnNextPoll;
+    private string _gatewayAdapterId = string.Empty;
     private string _selectedAdapterId = NetworkMonitorConstants.AutoAdapterId;
     private string _resolvedPrimaryAdapterId = string.Empty;
-    private string _resolvedPrimaryAdapterName = string.Empty;
-    private NetworkStats _currentStats = new();
+    private volatile NetworkStats _currentStats = new();
+    private volatile bool _usingInterfaceTable;
 
     public event EventHandler<NetworkStats>? StatsUpdated;
-
-    // IP Helper API is Windows-only, not available in cross-platform version
-    public bool IsUsingIpHelperApi => false;
+    public event EventHandler? AdaptersChanged;
+    public bool IsUsingIpHelperApi => _usingInterfaceTable;
 
     public CrossPlatformNetworkMonitorService(
         ILogger<CrossPlatformNetworkMonitorService> logger,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        INetworkInterfaceTableProvider? interfaceTable = null)
+        : this(logger, timeProvider ?? TimeProvider.System, interfaceTable, NetworkInterface.GetAllNetworkInterfaces)
     {
-        _logger = logger;
-        _timeProvider = timeProvider ?? TimeProvider.System;
-        _startTimestamp = _timeProvider.GetTimestamp();
-        InitializeAdapters();
     }
 
-    private void InitializeAdapters()
+    internal CrossPlatformNetworkMonitorService(
+        ILogger<CrossPlatformNetworkMonitorService> logger, TimeProvider timeProvider,
+        INetworkInterfaceTableProvider? interfaceTable, Func<NetworkInterface[]> enumerateAdapters)
     {
-        lock (_lock)
+        _logger = logger;
+        _timeProvider = timeProvider;
+        _interfaceTable = interfaceTable is { IsSupported: true } ? interfaceTable : null;
+        _enumerateAdapters = enumerateAdapters;
+        _startTimestamp = _timeProvider.GetTimestamp();
+        _topologyVersion = _interfaceTable?.TopologyVersion ?? 0;
+        RefreshTopology(_enumerateAdapters());
+        var nowMs = GetElapsedMilliseconds();
+        foreach (var state in _adapterStates.Values)
         {
-            _adapterStates.Clear();
+            if (TryReadManagedCounters(state.Interface) is { } counters)
+                state.StartSample(counters, nowMs);
+        }
+    }
 
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+    private long GetElapsedMilliseconds() => (long)_timeProvider.GetElapsedTime(_startTimestamp).TotalMilliseconds;
+
+    private bool RefreshTopology(NetworkInterface[] interfaces)
+    {
+        var activeIds = new HashSet<string>();
+        var changed = false;
+        foreach (var nic in interfaces)
+        {
+            if (nic.OperationalStatus != OperationalStatus.Up || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                IsFilterOrSystemAdapter(nic) || !activeIds.Add(nic.Id))
+                continue;
+
+            if (!_adapterStates.TryGetValue(nic.Id, out var state))
             {
-                if (nic.OperationalStatus == OperationalStatus.Up &&
-                    nic.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
-                    !IsFilterOrSystemAdapter(nic))
-                {
-                    try
-                    {
-                        // Use GetIPStatistics() to include both IPv4 and IPv6 traffic
-                        var stats = nic.GetIPStatistics();
-                        var isVirtual = IsVirtualAdapter(nic);
-
-                        _adapterStates[nic.Id] = new AdapterState
-                        {
-                            Adapter = MapAdapter(nic, isVirtual),
-                            LastBytesReceived = stats.BytesReceived,
-                            LastBytesSent = stats.BytesSent,
-                            SessionStartReceived = stats.BytesReceived,
-                            SessionStartSent = stats.BytesSent,
-                            LastPollTimestampMs = (long)_timeProvider.GetElapsedTime(_startTimestamp).TotalMilliseconds,
-                            IsVirtual = isVirtual
-                        };
-
-                        _logger.LogInformation("Discovered network adapter: {AdapterName} ({AdapterId}) Virtual={IsVirtual} Category={Category}",
-                            nic.Name, nic.Id, isVirtual, GetAdapterCategory(nic));
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to initialize adapter {AdapterName}", nic.Name);
-                    }
-                }
+                _adapterStates.Add(nic.Id, new AdapterState(nic));
+                changed = true;
+                _logger.LogInformation("Discovered network adapter: {AdapterName} ({AdapterId})", nic.Name, nic.Id);
+                continue;
             }
 
-            _logger.LogInformation("Initialized {AdapterCount} network adapters", _adapterStates.Count);
+            if (!state.Adapter.IsActive || state.Adapter.Name != nic.Name || state.Adapter.Description != nic.Description ||
+                state.Interface.NetworkInterfaceType != nic.NetworkInterfaceType || state.Adapter.Speed != nic.Speed)
+            {
+                state.Adapter = MapAdapter(nic, IsVirtualAdapter(nic));
+                changed = true;
+            }
+            state.Interface = nic;
         }
+
+        foreach (var (id, state) in _adapterStates)
+        {
+            if (state.Adapter.IsActive && !activeIds.Contains(id))
+            {
+                state.Adapter.IsActive = false;
+                state.MarkUnavailable();
+                changed = true;
+            }
+        }
+
+        _gatewayAdapterId = DetectGatewayAdapterId(interfaces);
+        return changed;
     }
 
     /// <summary>
@@ -420,7 +446,7 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
     {
         lock (_lock)
         {
-            var adapters = _adapterStates.Values.Select(s => s.Adapter);
+            var adapters = _adapterStates.Values.Select(s => s.Adapter).Where(adapter => adapter.IsActive);
 
             if (!includeVirtual)
             {
@@ -474,7 +500,7 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
     {
         lock (_lock)
         {
-            return DetectGatewayAdapterId();
+            return _interfaceTable is null ? DetectGatewayAdapterId(_enumerateAdapters()) : _gatewayAdapterId;
         }
     }
 
@@ -482,12 +508,12 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
     /// Detects the primary internet adapter by finding the adapter with a default gateway.
     /// Prefers adapters with IPv4 gateways, falls back to IPv6.
     /// </summary>
-    private string DetectGatewayAdapterId(NetworkInterface[]? networkInterfaces = null)
+    private string DetectGatewayAdapterId(NetworkInterface[] networkInterfaces)
     {
         string? bestAdapterId = null;
         bool bestHasIpv4Gateway = false;
 
-        foreach (var nic in networkInterfaces ?? NetworkInterface.GetAllNetworkInterfaces())
+        foreach (var nic in networkInterfaces)
         {
             if (nic.OperationalStatus != OperationalStatus.Up)
                 continue;
@@ -533,32 +559,20 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
 
     public void SetUseIpHelperApi(bool useIpHelper)
     {
-        // IP Helper API is Windows-only, ignore in cross-platform version
-        _logger.LogDebug("IP Helper API is not available in cross-platform version");
+        // Older profiles retain this preference. The backend now chooses the best available source.
     }
 
     public void ResetSession()
     {
+        bool adaptersChanged;
         lock (_lock)
         {
-            var nowMs = (long)_timeProvider.GetElapsedTime(_startTimestamp).TotalMilliseconds;
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (!_adapterStates.TryGetValue(nic.Id, out var state))
-                    continue;
-
-                try
-                {
-                    var stats = nic.GetIPStatistics();
-                    state.SessionStartReceived = stats.BytesReceived;
-                    state.SessionStartSent = stats.BytesSent;
-                    state.LastPollTimestampMs = nowMs;
-                }
-                catch (NetworkInformationException)
-                {
-                    // Adapter might have been disconnected
-                }
-            }
+            var nowMs = GetElapsedMilliseconds();
+            adaptersChanged = CollectReadings(nowMs, out _);
+            foreach (var state in _adapterStates.Values)
+                state.ResetSession();
+            foreach (var (state, counters) in _readings)
+                if (counters is { } current) state.StartSample(current, nowMs);
 
             _currentStats = new NetworkStats
             {
@@ -572,13 +586,105 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
 
             _logger.LogInformation("Network session reset");
         }
+        if (adaptersChanged) AdaptersChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private bool CollectReadings(long nowMs, out string gatewayAdapterId)
+    {
+        _readings.Clear();
+        var observedVersion = _interfaceTable?.TopologyVersion ?? 0;
+        var hasNativeTable = _interfaceTable?.TryRead(_interfaceCounters) == true;
+        _usingInterfaceTable = hasNativeTable;
+        var refresh = _interfaceTable is not null &&
+            (_refreshTopologyOnNextPoll || observedVersion != _topologyVersion ||
+             (!_interfaceTable.WatchesTopology && nowMs - _lastTopologyRefreshMs >= TopologyRetryMs));
+
+        NetworkInterface[]? interfaces = null;
+        if (refresh || !hasNativeTable)
+        {
+            try
+            {
+                interfaces = _enumerateAdapters();
+            }
+            catch (NetworkInformationException ex) when (hasNativeTable)
+            {
+                _logger.LogDebug(ex, "Unable to refresh adapter details; retrying on the next poll");
+                _refreshTopologyOnNextPoll = true;
+            }
+        }
+
+        var adaptersChanged = false;
+        if (_interfaceTable is not null && interfaces is not null)
+        {
+            adaptersChanged = RefreshTopology(interfaces);
+            _topologyVersion = observedVersion;
+            _lastTopologyRefreshMs = nowMs;
+            _refreshTopologyOnNextPoll = false;
+        }
+
+        if (hasNativeTable)
+        {
+            gatewayAdapterId = _gatewayAdapterId;
+            foreach (var state in _adapterStates.Values)
+            {
+                if (!state.Adapter.IsActive) continue;
+
+                if (!_interfaceCounters.TryGetValue(state.NativeId, out var sample))
+                {
+                    // Some drivers expose the managed interface under a different table identity.
+                    // Keep the bulk source for other adapters and read only this one through .NET.
+                    _readings.Add((state, TryReadManagedCounters(state.Interface)));
+                }
+                else if (sample.IsUp)
+                {
+                    _readings.Add((state, sample));
+                }
+                else
+                {
+                    // A link can go down between inventory and counter reads. Never publish its old rate.
+                    _refreshTopologyOnNextPoll |= state.HasSample;
+                    state.MarkUnavailable();
+                    if (gatewayAdapterId == state.Adapter.Id) gatewayAdapterId = string.Empty;
+                }
+            }
+        }
+        else
+        {
+            gatewayAdapterId = _interfaceTable is not null ? _gatewayAdapterId : string.Empty;
+            if (_interfaceTable is null && _selectedAdapterId == NetworkMonitorConstants.AutoAdapterId)
+                gatewayAdapterId = DetectGatewayAdapterId(interfaces!);
+            foreach (var nic in interfaces!)
+            {
+                if (nic.OperationalStatus == OperationalStatus.Up && _adapterStates.TryGetValue(nic.Id, out var state))
+                    _readings.Add((state, TryReadManagedCounters(nic)));
+            }
+        }
+
+        return adaptersChanged;
+    }
+
+    private NetworkInterfaceCounters? TryReadManagedCounters(NetworkInterface nic)
+    {
+        try
+        {
+            var stats = nic.GetIPStatistics();
+            return new NetworkInterfaceCounters(stats.BytesReceived, stats.BytesSent, true);
+        }
+        catch (NetworkInformationException ex)
+        {
+            _logger.LogDebug(ex, "Unable to read counters for adapter {AdapterId}", nic.Id);
+            return null;
+        }
     }
 
     public void Poll()
     {
+        bool adaptersChanged;
+        NetworkStats published;
         lock (_lock)
         {
-            var nowMs = (long)_timeProvider.GetElapsedTime(_startTimestamp).TotalMilliseconds;
+            var nowMs = GetElapsedMilliseconds();
+            adaptersChanged = CollectReadings(nowMs, out var gatewayAdapterId);
 
             // Physical adapter totals
             long physicalDownloadSpeed = 0;
@@ -602,111 +708,63 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
             var activeVpnAdapters = new List<string>();
             var connectedVpnAdapters = new List<string>();
             bool isAutoMode = _selectedAdapterId == NetworkMonitorConstants.AutoAdapterId;
-            var networkInterfaces = NetworkInterface.GetAllNetworkInterfaces();
-            string resolvedAutoAdapterId = isAutoMode ? DetectGatewayAdapterId(networkInterfaces) : string.Empty;
-            string resolvedAutoAdapterName = string.Empty;
-            bool hasSelectedAdapter = !string.IsNullOrEmpty(_selectedAdapterId) && !isAutoMode;
+            var resolvedAutoAdapterId = isAutoMode ? gatewayAdapterId : string.Empty;
+            var resolvedAutoAdapterName = _adapterStates.TryGetValue(resolvedAutoAdapterId, out var autoState)
+                ? autoState.Adapter.DisplayName : string.Empty;
+            var effectiveSelectedId = isAutoMode ? resolvedAutoAdapterId : _selectedAdapterId;
+            var hasSelectedAdapter = !string.IsNullOrEmpty(effectiveSelectedId);
 
-            // In auto mode, the "selected" adapter is the gateway adapter
-            if (isAutoMode && !string.IsNullOrEmpty(resolvedAutoAdapterId))
+            foreach (var (state, counters) in _readings)
             {
-                hasSelectedAdapter = true;
-                if (_adapterStates.TryGetValue(resolvedAutoAdapterId, out var autoState))
+                if (state.Adapter.IsKnownVpn)
+                    connectedVpnAdapters.Add(state.Adapter.DisplayName);
+
+                if (counters is not { } sample)
                 {
-                    resolvedAutoAdapterName = autoState.Adapter.DisplayName;
+                    state.DownloadSpeedBps = 0;
+                    state.UploadSpeedBps = 0;
+                    continue;
+                }
+
+                state.UpdateSample(sample, nowMs);
+                if (state.Adapter.Id == effectiveSelectedId)
+                {
+                    selectedDownloadSpeed = state.DownloadSpeedBps;
+                    selectedUploadSpeed = state.UploadSpeedBps;
+                }
+
+                if (state.Adapter.IsKnownVpn)
+                {
+                    vpnDownloadSpeed += state.DownloadSpeedBps;
+                    vpnUploadSpeed += state.UploadSpeedBps;
+                    if (state.DownloadSpeedBps > 0 || state.UploadSpeedBps > 0)
+                        activeVpnAdapters.Add(state.Adapter.DisplayName);
+                }
+                else if (!state.Adapter.IsVirtual)
+                {
+                    physicalDownloadSpeed += state.DownloadSpeedBps;
+                    physicalUploadSpeed += state.UploadSpeedBps;
                 }
             }
 
-            foreach (var nic in networkInterfaces)
+            // Keep recorded traffic when a link drops or its counters restart.
+            foreach (var state in _adapterStates.Values)
             {
-                if (!_adapterStates.TryGetValue(nic.Id, out var state))
-                    continue;
+                if (state.Adapter.Id == effectiveSelectedId)
+                {
+                    selectedSessionReceived = state.SessionBytesReceived;
+                    selectedSessionSent = state.SessionBytesSent;
+                }
 
-                if (nic.OperationalStatus != OperationalStatus.Up)
-                    continue;
-
-                // Track connected VPN adapters (regardless of traffic)
                 if (state.Adapter.IsKnownVpn)
                 {
-                    connectedVpnAdapters.Add(state.Adapter.DisplayName);
+                    vpnSessionReceived += state.SessionBytesReceived;
+                    vpnSessionSent += state.SessionBytesSent;
                 }
-
-                try
+                else if (!state.Adapter.IsVirtual)
                 {
-                    // Use GetIPStatistics() which includes both IPv4 and IPv6 traffic
-                    // This matches what Task Manager shows
-                    var stats = nic.GetIPStatistics();
-                    var elapsedMs = nowMs - state.LastPollTimestampMs;
-
-                    // Only calculate if we have meaningful elapsed time (at least 100ms)
-                    if (elapsedMs >= 100)
-                    {
-                        var bytesReceivedDelta = stats.BytesReceived - state.LastBytesReceived;
-                        var bytesSentDelta = stats.BytesSent - state.LastBytesSent;
-
-                        // Handle counter reset (system reboot)
-                        if (bytesReceivedDelta < 0) bytesReceivedDelta = stats.BytesReceived;
-                        if (bytesSentDelta < 0) bytesSentDelta = stats.BytesSent;
-
-                        // Calculate bytes per second: (bytes * 1000) / elapsedMs
-                        state.DownloadSpeedBps = bytesReceivedDelta * 1000 / elapsedMs;
-                        state.UploadSpeedBps = bytesSentDelta * 1000 / elapsedMs;
-
-                        // Debug logging to diagnose speed calculation
-                        if (state.DownloadSpeedBps > 100000 || state.UploadSpeedBps > 100000) // Only log significant traffic
-                        {
-                            _logger.LogDebug(
-                                "Adapter {Name}: elapsed={ElapsedMs}ms, rxDelta={RxDelta}, txDelta={TxDelta}, rxSpeed={RxSpeed} B/s, txSpeed={TxSpeed} B/s",
-                                state.Adapter.Name, elapsedMs, bytesReceivedDelta, bytesSentDelta,
-                                state.DownloadSpeedBps, state.UploadSpeedBps);
-                        }
-
-                        state.LastBytesReceived = stats.BytesReceived;
-                        state.LastBytesSent = stats.BytesSent;
-                        state.LastPollTimestampMs = nowMs;
-
-                        var sessionReceived = stats.BytesReceived - state.SessionStartReceived;
-                        var sessionSent = stats.BytesSent - state.SessionStartSent;
-
-                        // If a specific adapter is selected (or auto-resolved), track it
-                        var effectiveSelectedId = isAutoMode ? resolvedAutoAdapterId : _selectedAdapterId;
-                        if (hasSelectedAdapter && effectiveSelectedId == nic.Id)
-                        {
-                            selectedDownloadSpeed = state.DownloadSpeedBps;
-                            selectedUploadSpeed = state.UploadSpeedBps;
-                            selectedSessionReceived = sessionReceived;
-                            selectedSessionSent = sessionSent;
-                        }
-
-                        // Always categorize traffic for VPN analysis
-                        if (state.Adapter.IsKnownVpn)
-                        {
-                            // This is VPN tunnel traffic (the "actual" user payload)
-                            vpnDownloadSpeed += state.DownloadSpeedBps;
-                            vpnUploadSpeed += state.UploadSpeedBps;
-                            vpnSessionReceived += sessionReceived;
-                            vpnSessionSent += sessionSent;
-
-                            // Track active VPN adapters (those with traffic)
-                            if (state.DownloadSpeedBps > 0 || state.UploadSpeedBps > 0)
-                            {
-                                activeVpnAdapters.Add(state.Adapter.DisplayName);
-                            }
-                        }
-                        else if (!state.IsVirtual)
-                        {
-                            // Physical adapter traffic (includes VPN overhead when VPN is active)
-                            physicalDownloadSpeed += state.DownloadSpeedBps;
-                            physicalUploadSpeed += state.UploadSpeedBps;
-                            physicalSessionReceived += sessionReceived;
-                            physicalSessionSent += sessionSent;
-                        }
-                    }
-                }
-                catch (NetworkInformationException ex)
-                {
-                    // Adapter might have been disconnected
-                    _logger.LogWarning(ex, "Error reading stats for adapter {AdapterId}", nic.Id);
+                    physicalSessionReceived += state.SessionBytesReceived;
+                    physicalSessionSent += state.SessionBytesSent;
                 }
             }
 
@@ -753,7 +811,7 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
                                  (physicalDownloadSpeed > 0 || physicalUploadSpeed > 0);
             bool isVpnConnected = connectedVpnAdapters.Count > 0;
 
-            _currentStats = new NetworkStats
+            _currentStats = published = new NetworkStats
             {
                 Timestamp = DateTime.Now,
                 DownloadSpeedBps = displayDownloadSpeed,
@@ -782,7 +840,6 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
             {
                 var previousId = _resolvedPrimaryAdapterId;
                 _resolvedPrimaryAdapterId = resolvedAutoAdapterId;
-                _resolvedPrimaryAdapterName = resolvedAutoAdapterName;
 
                 if (!string.IsNullOrEmpty(previousId))
                 {
@@ -793,7 +850,8 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
         }
 
         // Fire event outside the lock to prevent deadlocks if handlers call back into this service
-        StatsUpdated?.Invoke(this, _currentStats);
+        if (adaptersChanged) AdaptersChanged?.Invoke(this, EventArgs.Empty);
+        StatsUpdated?.Invoke(this, published);
     }
 
     private NetworkStats CreateStats(AdapterState state)
@@ -803,8 +861,8 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
             Timestamp = DateTime.Now,
             DownloadSpeedBps = state.DownloadSpeedBps,
             UploadSpeedBps = state.UploadSpeedBps,
-            SessionBytesReceived = state.LastBytesReceived - state.SessionStartReceived,
-            SessionBytesSent = state.LastBytesSent - state.SessionStartSent,
+            SessionBytesReceived = state.SessionBytesReceived,
+            SessionBytesSent = state.SessionBytesSent,
             AdapterId = state.Adapter.Id
         };
     }
@@ -812,20 +870,60 @@ public sealed class CrossPlatformNetworkMonitorService : INetworkMonitorService
     /// <summary>
     /// Internal state for tracking adapter statistics
     /// </summary>
-    private class AdapterState
+    private sealed class AdapterState(NetworkInterface nic)
     {
-        public NetworkAdapter Adapter { get; set; } = new();
-        public long LastBytesReceived { get; set; }
-        public long LastBytesSent { get; set; }
-        public long SessionStartReceived { get; set; }
-        public long SessionStartSent { get; set; }
-        public long LastPollTimestampMs { get; set; }
+        private NetworkInterfaceCounters? _previous;
+        private long _lastPollTimestampMs;
+
+        public NetworkInterface Interface { get; set; } = nic;
+        public Guid NativeId { get; } = Guid.TryParse(nic.Id, out var id) ? id : Guid.Empty;
+        public NetworkAdapter Adapter { get; set; } = MapAdapter(nic, IsVirtualAdapter(nic));
+        public long SessionBytesReceived { get; private set; }
+        public long SessionBytesSent { get; private set; }
         public long DownloadSpeedBps { get; set; }
         public long UploadSpeedBps { get; set; }
-        /// <summary>
-        /// Virtual adapters (Hyper-V, VMware, VPN tunnels) are excluded from "All Adapters"
-        /// aggregate to avoid double-counting traffic that passes through multiple interfaces.
-        /// </summary>
-        public bool IsVirtual { get; set; }
+        public bool HasSample => _previous is not null;
+
+        public void StartSample(NetworkInterfaceCounters current, long nowMs)
+        {
+            _previous = current;
+            _lastPollTimestampMs = nowMs;
+        }
+
+        public void UpdateSample(NetworkInterfaceCounters current, long nowMs)
+        {
+            if (_previous is not { } previous)
+            {
+                StartSample(current, nowMs);
+                return;
+            }
+
+            var elapsedMs = nowMs - _lastPollTimestampMs;
+            if (elapsedMs < 100) return;
+
+            var received = current.BytesReceived >= previous.BytesReceived
+                ? current.BytesReceived - previous.BytesReceived : current.BytesReceived;
+            var sent = current.BytesSent >= previous.BytesSent
+                ? current.BytesSent - previous.BytesSent : current.BytesSent;
+            DownloadSpeedBps = received * 1000 / elapsedMs;
+            UploadSpeedBps = sent * 1000 / elapsedMs;
+            SessionBytesReceived += received;
+            SessionBytesSent += sent;
+            StartSample(current, nowMs);
+        }
+
+        public void MarkUnavailable()
+        {
+            _previous = null;
+            DownloadSpeedBps = 0;
+            UploadSpeedBps = 0;
+        }
+
+        public void ResetSession()
+        {
+            SessionBytesReceived = 0;
+            SessionBytesSent = 0;
+            MarkUnavailable();
+        }
     }
 }

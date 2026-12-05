@@ -1366,6 +1366,32 @@ public class SettingsViewModelTests : IAsyncDisposable
     }
 
     [Test]
+    public async Task AdapterChoices_KeepSavedMonitorAndTrayPinsUntilReconnect()
+    {
+        const string adapterId = "ethernet";
+        _persistence.GetSettingsAsync().Returns(new AppSettings
+        {
+            SelectedAdapterId = adapterId,
+            TrayTrafficAdapterId = adapterId
+        });
+        var viewModel = CreateViewModel();
+        await viewModel.InitializationTask;
+
+        viewModel.SelectedAdapter?.Id.Should().Be(adapterId);
+        viewModel.SelectedTrayAdapter?.Id.Should().Be(adapterId);
+        viewModel.SelectedTrayAdapter?.IsActive.Should().BeFalse();
+
+        var reconnected = new NetworkAdapter { Id = adapterId, Name = "Ethernet", IsActive = true };
+        _networkMonitor.GetAdapters(Arg.Any<bool>()).Returns(new[] { reconnected });
+        _networkMonitor.AdaptersChanged += Raise.Event<EventHandler>(this, EventArgs.Empty);
+        _fakeTimeProvider.Advance(TimeSpan.FromSeconds(1));
+
+        viewModel.SelectedAdapter.Should().BeSameAs(reconnected);
+        viewModel.SelectedTrayAdapter.Should().BeSameAs(reconnected);
+        await _persistence.DidNotReceive().SaveSettingsAsync(Arg.Any<AppSettings>());
+    }
+
+    [Test]
     public async Task Constructor_WithEmptyAdapterList_StillHasAutoItem()
     {
         // Arrange

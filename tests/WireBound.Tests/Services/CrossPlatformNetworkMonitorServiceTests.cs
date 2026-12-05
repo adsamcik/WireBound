@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Reflection;
 using Microsoft.Extensions.Logging;
@@ -5,16 +6,14 @@ using Microsoft.Extensions.Time.Testing;
 using WireBound.Avalonia.Services;
 using WireBound.Core.Models;
 using WireBound.Core.Services;
+using WireBound.Platform.Abstract.Services;
 
 namespace WireBound.Tests.Services;
 
 /// <summary>
 /// Tests for CrossPlatformNetworkMonitorService.
 ///
-/// The service directly calls the static NetworkInterface.GetAllNetworkInterfaces(),
-/// which cannot be mocked. Tests are therefore split into two categories:
-///   1. Unit tests for classification logic (private static methods via reflection + mocked NetworkInterface)
-///   2. Integration-style tests for public API behaviour (uses real system adapters)
+/// Covers topology changes with supplied snapshots and checks the managed fallback against the host.
 /// </summary>
 public class CrossPlatformNetworkMonitorServiceTests
 {
@@ -60,6 +59,163 @@ public class CrossPlatformNetworkMonitorServiceTests
 
     private static T InvokeStatic<T>(string methodName, params object[] args) =>
         (T)InvokeStatic(methodName, args)!;
+
+    [Test]
+    public void BulkPolling_RefreshesTopologyWhenNotifiedAndPreservesSessionCounters()
+    {
+        var wired = MockPollingAdapter("Ethernet", hasGateway: true);
+        var wireless = MockPollingAdapter("Wi-Fi", hasGateway: true);
+        NetworkInterface[] inventory = [wired];
+        var reads = new Dictionary<Guid, NetworkInterfaceCounters>
+        {
+            [Guid.Parse(wired.Id)] = new(200, 150, true)
+        };
+        var table = CreateInterfaceTable(reads);
+        var discoveryCount = 0;
+        var service = new CrossPlatformNetworkMonitorService(_logger, _fakeTimeProvider, table,
+            () => { discoveryCount++; return inventory; });
+        var changes = 0;
+        service.AdaptersChanged += (_, _) => changes++;
+
+        _fakeTimeProvider.Advance(TimeSpan.FromSeconds(1));
+        service.Poll();
+        service.IsUsingIpHelperApi.Should().BeTrue();
+        service.GetCurrentStats().DownloadSpeedBps.Should().Be(100);
+        service.GetCurrentStats().ResolvedPrimaryAdapterId.Should().Be(wired.Id);
+        discoveryCount.Should().Be(1);
+
+        inventory = [wireless];
+        reads.Clear();
+        reads[Guid.Parse(wireless.Id)] = new(10_000, 10_000, true);
+        table.TopologyVersion.Returns(1L);
+        _fakeTimeProvider.Advance(TimeSpan.FromSeconds(1));
+        service.Poll();
+        discoveryCount.Should().Be(2);
+        changes.Should().Be(1);
+        service.GetAdapters().Select(adapter => adapter.Id).Should().Equal(wireless.Id);
+        service.GetCurrentStats().ResolvedPrimaryAdapterId.Should().Be(wireless.Id);
+        service.GetCurrentStats().DownloadSpeedBps.Should().Be(0);
+        service.GetStats(wired.Id).SessionBytesReceived.Should().Be(100);
+
+        reads[Guid.Parse(wireless.Id)] = new(10_250, 10_005, true);
+        _fakeTimeProvider.Advance(TimeSpan.FromSeconds(1));
+        service.Poll();
+        service.GetCurrentStats().DownloadSpeedBps.Should().Be(250);
+        discoveryCount.Should().Be(2);
+        changes.Should().Be(1);
+        wired.Received(1).GetIPStatistics();
+        wireless.DidNotReceive().GetIPStatistics();
+    }
+
+    [Test]
+    public void BulkPolling_UsesManagedCountersOnlyForAnUnmatchedAdapter()
+    {
+        var wired = MockPollingAdapter("Ethernet", hasGateway: true);
+        var wireless = MockPollingAdapter("Wi-Fi", hasGateway: false);
+        var wiredStats = wired.GetIPStatistics();
+        var discoveryCount = 0;
+        var table = CreateInterfaceTable(new Dictionary<Guid, NetworkInterfaceCounters>
+        {
+            [Guid.Parse(wireless.Id)] = new(700, 500, true)
+        });
+        var service = new CrossPlatformNetworkMonitorService(_logger, _fakeTimeProvider, table,
+            () => { discoveryCount++; return [wired, wireless]; });
+
+        wiredStats.BytesReceived.Returns(300);
+        _fakeTimeProvider.Advance(TimeSpan.FromSeconds(1));
+        service.Poll();
+        _fakeTimeProvider.Advance(TimeSpan.FromSeconds(1));
+        service.Poll();
+
+        service.GetCurrentStats().ResolvedPrimaryAdapterId.Should().Be(wired.Id);
+        service.GetStats(wired.Id).SessionBytesReceived.Should().Be(200);
+        service.GetStats(wireless.Id).SessionBytesReceived.Should().Be(600);
+        discoveryCount.Should().Be(1);
+        wireless.Received(1).GetIPStatistics();
+    }
+
+    [Test]
+    public void BulkPolling_ReevaluatesGatewayWithTheSameAdaptersAndRecoversFromTableFailure()
+    {
+        var wired = MockPollingAdapter("Ethernet", hasGateway: true);
+        var wireless = MockPollingAdapter("Wi-Fi", hasGateway: false);
+        var reads = new Dictionary<Guid, NetworkInterfaceCounters>
+        {
+            [Guid.Parse(wired.Id)] = new(110, 110, true),
+            [Guid.Parse(wireless.Id)] = new(150, 150, true)
+        };
+        var table = CreateInterfaceTable(reads);
+        var service = new CrossPlatformNetworkMonitorService(_logger, _fakeTimeProvider, table, () => [wired, wireless]);
+
+        SetGateway(wired, false);
+        SetGateway(wireless, true);
+        table.TopologyVersion.Returns(1L);
+        _fakeTimeProvider.Advance(TimeSpan.FromSeconds(1));
+        service.Poll();
+        service.GetPrimaryAdapterId().Should().Be(wireless.Id);
+        service.GetCurrentStats().DownloadSpeedBps.Should().Be(50);
+
+        table.TryRead(Arg.Any<Dictionary<Guid, NetworkInterfaceCounters>>()).Returns(false);
+        wireless.GetIPStatistics().BytesReceived.Returns(250);
+        _fakeTimeProvider.Advance(TimeSpan.FromSeconds(1));
+        service.Poll();
+        service.IsUsingIpHelperApi.Should().BeFalse();
+        service.GetCurrentStats().DownloadSpeedBps.Should().Be(100);
+
+        ConfigureTable(table, reads);
+        reads[Guid.Parse(wireless.Id)] = new(350, 300, true);
+        _fakeTimeProvider.Advance(TimeSpan.FromSeconds(1));
+        service.Poll();
+        service.IsUsingIpHelperApi.Should().BeTrue();
+        service.GetCurrentStats().DownloadSpeedBps.Should().Be(100);
+        service.GetCurrentStats().SessionBytesReceived.Should().Be(250);
+    }
+
+    private static INetworkInterfaceTableProvider CreateInterfaceTable(Dictionary<Guid, NetworkInterfaceCounters> sources)
+    {
+        var table = Substitute.For<INetworkInterfaceTableProvider>();
+        table.IsSupported.Returns(true);
+        table.WatchesTopology.Returns(true);
+        ConfigureTable(table, sources);
+        return table;
+    }
+
+    private static void ConfigureTable(INetworkInterfaceTableProvider table, Dictionary<Guid, NetworkInterfaceCounters> sources)
+    {
+        table.TryRead(Arg.Any<Dictionary<Guid, NetworkInterfaceCounters>>()).Returns(call =>
+        {
+            var destination = call.Arg<Dictionary<Guid, NetworkInterfaceCounters>>();
+            destination.Clear();
+            foreach (var (id, counters) in sources) destination.Add(id, counters);
+            return true;
+        });
+    }
+
+    private static NetworkInterface MockPollingAdapter(string name, bool hasGateway)
+    {
+        var nic = MockNic(name);
+        var stats = Substitute.For<IPInterfaceStatistics>();
+        stats.BytesReceived.Returns(100);
+        stats.BytesSent.Returns(100);
+        nic.GetIPStatistics().Returns(stats);
+        SetGateway(nic, hasGateway);
+        return nic;
+    }
+
+    private static void SetGateway(NetworkInterface nic, bool hasGateway)
+    {
+        var properties = Substitute.For<IPInterfaceProperties>();
+        var gateway = Substitute.For<GatewayIPAddressInformation>();
+        gateway.Address.Returns(IPAddress.Parse("192.0.2.1"));
+        properties.GatewayAddresses.Returns(new TestGatewayAddresses(hasGateway ? [gateway] : []));
+        nic.GetIPProperties().Returns(properties);
+    }
+
+    private sealed class TestGatewayAddresses(GatewayIPAddressInformation[] entries) : GatewayIPAddressInformationCollection
+    {
+        public override int Count => entries.Length;
+        public override IEnumerator<GatewayIPAddressInformation> GetEnumerator() => entries.AsEnumerable().GetEnumerator();
+    }
 
     // ═══════════════════════════════════════════════════════════════════════
     // 1. Adapter Discovery
